@@ -360,12 +360,16 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         ignoreUp = false
         val s = session
         if (s == null) {
-            error = if (running) "Not connected to the brain yet. Wait for Ready, then try again." else "Tap Start first."
+            tell(if (running) "Not connected to the brain yet (${label.ifEmpty { "starting" }}). Wait for Ready, then tap the mic again."
+                 else "Tap Start first, then the mic.")
             return
         }
-        if (live) return
+        if (live) {
+            tell("Live is on: just speak. Tap the Live button to turn it off.")
+            return
+        }
         if (!voice.micAllowed()) {
-            error = "Allow the microphone for Freefall to talk to it."
+            tell("Allow the microphone for Freefall (Settings > Permissions), then tap the mic again.")
             return
         }
         voice.stopSpeaking()
@@ -375,6 +379,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         talkOnPhone = usePhoneSpeech()
         if (talkOnPhone) {
             partial = ""
+            watchTalk(60)
             voice.listenOnPhone(app.settings.language,
                 partial = { partial = it; overlay?.status("“$it”") },
                 log = { note(it) }) { text, why ->
@@ -397,7 +402,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             s.beginTalk()
             if (!voice.startMic { s.sendAudio(it) }) {
                 talking = false
-                error = "The microphone did not start (another app may be using it)."
+                tell("The microphone did not start (another app may be using it).")
                 return
             }
             // Tap to talk on the brain's path: send after 30 s at most.
@@ -416,9 +421,38 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         finishTalk()
     }
 
+    /** A message where the user looks: the status card and the conversation. */
+    private fun tell(message: String) {
+        error = message
+        addChat("Error", message)
+        main.post { overlay?.status(message.take(80)) }
+    }
+
+    /**
+     * The phone's recognizer must answer within `seconds`; one that never does
+     * (some phones' services) would otherwise leave the mic stuck on, and every
+     * later tap would do nothing.
+     */
+    private fun watchTalk(seconds: Long) {
+        val started = talkStartedAt
+        worker.schedule({
+            if (talking && talkOnPhone && talkStartedAt == started) {
+                voice.cancelListening()
+                talking = false
+                partial = ""
+                phoneSpeechBroken = true
+                tell("The phone's speech recognizer did not answer. Tap the mic and try again" +
+                    (if (brainStt && !brainSpeechBroken) " (the brain's speech-to-text is used now)." else "."))
+            }
+        }, seconds, TimeUnit.SECONDS)
+    }
+
     private fun finishTalk() {
         if (!talking) return
-        if (talkOnPhone) voice.stopListening() else {
+        if (talkOnPhone) {
+            voice.stopListening()
+            watchTalk(5)
+        } else {
             voice.stopMic()
             session?.endAudio()
             talking = false
