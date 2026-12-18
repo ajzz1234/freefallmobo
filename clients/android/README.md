@@ -1,0 +1,96 @@
+# Freefall for Android
+
+The same assistant as on the computer: you ask, and it looks at the screen and
+taps, types and scrolls for you. The brain (`src/freefall`, the same Python as
+on macOS, Windows and Linux) runs **inside the app** through Chaquopy, on
+`ws://127.0.0.1:<port>/v1/session`, and speaks protocol v1
+(`protocol/README.md`) with platform `android`. Any model the brain supports
+works: OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, Vercel AI Gateway, or
+any OpenAI-compatible server (Ollama, LM Studio, vLLM...) through **Custom**.
+**Demo** needs no key and only plans.
+
+```
+make apk                 # debug APK: app/build/outputs/apk/debug/app-debug.apk
+make test-android        # JVM tests (protocol, gestures, session, the real brain end to end) and lint
+make screenshots-android # renders the screens on the JVM and compares them with app/src/test/snapshots
+```
+
+Needs `ANDROID_HOME` (SDK 36) and a Python 3.13 for Chaquopy's build
+(`FREEFALL_BUILD_PYTHON`, else `python3.13` on PATH). The build downloads the
+phone's Python packages from PyPI and from chaquo.com (Pillow). Install with
+`adb install app/build/outputs/apk/debug/app-debug.apk`.
+
+## On the phone
+
+1. Open Freefall. The introduction says what is sent and to whom, then asks
+   for a model and key (stored encrypted with the Android Keystore; only the
+   brain in this app reads it, and sends it only to that provider).
+2. Turn on **Freefall** in Settings › Accessibility. That is how it reads the
+   screen's controls and taps, types and scrolls.
+3. Tap **Start** and allow screen capture (once per start; Android asks
+   every time). A bubble stays on top of other apps: tap it to come back,
+   hold 🎙 to talk, ■ to stop.
+
+Stop at once: **■** on the bubble, **Stop** in the notification, or
+**volume down twice** within a second (once interrupts the current step,
+like Esc on the computer; Settings can turn this off). In Phone mode,
+touching the screen yourself while it acts also interrupts it (you take
+over). **Quit** in the notification ends the session and the brain.
+
+## Modes
+
+| Mode | In the app | What it does on Android |
+|---|---|---|
+| dry-run | Dry run | Plans and draws what it would do; touches nothing. Always the mode of Demo. |
+| guide | Guide | Explains, points and draws on top of your screen; never taps. |
+| background | One app | Acts only in the app you pick (Private mode), only while that app is in front: frames show only its windows (the rest is black), the element table holds only its controls, and every action is refused if another app comes in front. Android has no input that reaches an app behind another one, so unlike on the computer it does **not** act while you use something else. |
+| drive | Phone | Uses the whole phone like you would. Needs the consent the app asks for once. Asks before sending, buying or deleting (confirm card on top of the screen). |
+
+The app never widens a mode: Phone without consent falls back to One app
+when an app is picked, else to Dry run; One app without an app falls back to
+Dry run (`Providers.effectiveMode`, `ModeTest`).
+
+Always, in every mode: password fields are painted black before a screenshot
+leaves the phone, and nothing goes anywhere but the model you chose (plus
+OpenAI's speech-to-text if you saved an OpenAI key for voice; otherwise the
+phone's own recognizer hears you).
+
+## How it maps to the computer clients
+
+| Part | Android |
+|---|---|
+| Screen | MediaProjection (one VirtualDisplay, resized on rotation); the accessibility screenshot when capture was not allowed |
+| Controls | AccessibilityNodeInfo tree → the element table (`ax.elements`) |
+| Pointer | `dispatchGesture`: tap, double tap, long press, swipe, drag with continued strokes; scroll as a swipe |
+| Keys | Global actions (back, home, recents, notifications, quick settings), and on the focused field: set text, selection, IME enter, copy, cut, paste. Keys and aliases: `src/freefall/act/keys.py` (`ANDROID_KEYS`) |
+| Open | URLs by intent, apps by their launcher label |
+| Draw | An accessibility overlay: boxes, arrows, ink, step badges, cards, the companion dot and tap ripples |
+| Voice | 24 kHz mic to the brain's speech-to-text, or the phone's recognizer; spoken answers with the phone's TTS or the live voice model |
+
+## UI
+
+Jetpack Compose with Material 3 Expressive (connected button groups, shape
+morphing, the wavy progress and loading indicators, expressive motion) and
+liquid glass from [Kyant's backdrop](https://github.com/Kyant0/AndroidLiquidGlass)
+(Apache-2.0): blur, vibrancy and lens refraction over the moving background.
+Glass needs Android 12 or later for blur and lens; on Android 11 the glass
+shows as its tint.
+
+Versions are pinned on purpose: Compose BOM 2026.06.01 with material3
+1.5.0-alpha18 (the Expressive APIs; later releases need AGP 9.1 and
+compileSdk 37) and backdrop 1.0.6 (2.x needs compileSdk 37). Move them
+together with AGP.
+
+Screenshots (`make screenshots-android`) use Paparazzi on the JVM. Layoutlib
+draws no RenderEffect, so the goldens show glass without blur.
+
+## Code
+
+```
+app/src/main/java/dev/freefall/android/
+  core/    protocol, session, gestures, element table, lines (no Android UI; JVM-tested)
+  agent/   AccessibilityService, capture, overlay (bubble, drawing, confirm), voice, foreground service, controller
+  brain/   starts and stops the embedded brain (app/src/main/python/freefall_android.py)
+  data/    providers, settings, encrypted keys
+  ui/      Compose screens, theme, glass
+```

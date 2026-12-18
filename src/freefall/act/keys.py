@@ -163,6 +163,22 @@ MODIFIER_FLAGS: dict[str, int] = {
 
 MODIFIERS = frozenset(MODIFIER_FLAGS)
 
+# The Android client's system keys (platform "android"): global actions of
+# its accessibility service, not keyboard keys. They have no key code: a
+# desktop session refuses them (brain/loop.py) and no desktop executor posts them.
+ANDROID_KEYS = frozenset({"back", "recents", "notifications", "quicksettings"})
+ANDROID_ALIASES: dict[str, str] = {
+    "recent": "recents",
+    "recentapps": "recents",
+    "recent_apps": "recents",
+    "overview": "recents",
+    "appswitch": "recents",
+    "app_switch": "recents",
+    "appswitcher": "recents",
+    "notification": "notifications",
+    "quick_settings": "quicksettings",
+}
+
 
 def normalize_key(name: str) -> str | None:
     """Return the canonical key name, or None if unknown."""
@@ -176,7 +192,8 @@ def normalize_key(name: str) -> str | None:
     if sys.platform == "win32" and k == "delete":
         return "forwarddelete"
     k = ALIASES.get(k, k)
-    return k if k in KEY_CODES else None
+    k = ANDROID_ALIASES.get(k, k)
+    return k if k in KEY_CODES or k in ANDROID_KEYS else None
 
 
 def parse_combo(combo: str) -> list[str] | None:

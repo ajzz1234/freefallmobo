@@ -1,0 +1,661 @@
+package dev.freefall.android.agent
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings as SysSettings
+import android.view.Display
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
+import android.view.accessibility.AccessibilityWindowInfo
+import androidx.core.content.FileProvider
+import dev.freefall.android.FreefallApp
+import dev.freefall.android.core.AxAction
+import dev.freefall.android.core.AxElement
+import dev.freefall.android.core.AxFocus
+import dev.freefall.android.core.AxNode
+import dev.freefall.android.core.Device
+import dev.freefall.android.core.KeyAction
+import dev.freefall.android.core.LineError
+import dev.freefall.android.core.Mapping
+import dev.freefall.android.core.Mode
+import dev.freefall.android.core.Pt
+import dev.freefall.android.core.Touch
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.hypot
+import kotlin.math.max
+
+/**
+ * Freefall's hands and eyes on Android: gestures (dispatchGesture), global
+ * actions, text field actions and the accessibility tree, the counterpart of
+ * the Mac's EventPoster, Executor and AX reader. Turned on by the user in
+ * Settings > Accessibility; it does nothing on its own: only the session the
+ * user started calls it.
+ */
+class AgentService : AccessibilityService(), Device {
+    companion object {
+        @Volatile var instance: AgentService? = null
+            private set
+
+        fun enabled(ctx: Context): Boolean {
+            val list = SysSettings.Secure.getString(ctx.contentResolver, SysSettings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+            val me = "${ctx.packageName}/${AgentService::class.java.name}"
+            val short = "${ctx.packageName}/.agent.AgentService"
+            return list.split(':').any { it.equals(me, true) || it.equals(short, true) }
+        }
+    }
+
+    /** Key events and window changes for the controller. */
+    interface Listener {
+        fun volumeDown()
+        fun escapeKey()
+        fun frontChanged(pkg: String?, name: String?)
+    }
+
+    @Volatile var listener: Listener? = null
+    @Volatile var overlay: Overlay? = null
+    @Volatile var filterVolume = true
+
+    private val cancelled = AtomicBoolean(false)
+    @Volatile private var cancelledAt = 0L
+    private var heldStroke: GestureDescription.StrokeDescription? = null
+    private var heldAt: Pt? = null
+    private var lastFront: String? = null
+    private val shots = Executors.newSingleThreadExecutor()
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        FreefallApp.get().agentConnected(this)
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
+        overlay?.hide()
+        overlay = null
+        FreefallApp.get().agentDisconnected()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        instance = null
+        super.onDestroy()
+    }
+
+    override fun onInterrupt() {}
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val t = event?.eventType ?: return
+        if (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || t == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            val pkg = frontPackage()
+            if (pkg != lastFront) {
+                lastFront = pkg
+                listener?.frontChanged(pkg, pkg?.let { appName(it) })
+            }
+        }
+    }
+
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return false
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_DOWN -> if (filterVolume) listener?.volumeDown()
+            KeyEvent.KEYCODE_ESCAPE -> listener?.escapeKey()
+        }
+        return false // the key still does what it always does
+    }
+
+    // ------------------------------------------------------------ the screen
+
+    /** Real size of the default display in pixels (gesture coordinates). */
+    fun screenSize(): Pair<Int, Int> {
+        val wm = getSystemService(WindowManager::class.java)
+        val b = wm.maximumWindowMetrics.bounds
+        return b.width() to b.height()
+    }
+
+    private fun appWindows(): List<AccessibilityWindowInfo> =
+        try { windows } catch (_: Throwable) { emptyList() }.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+
+    /** The package of the app in front (not the system bars or the shade). */
+    fun frontPackage(): String? {
+        val apps = appWindows()
+        val w = apps.firstOrNull { it.isActive } ?: apps.firstOrNull { it.isFocused } ?: apps.firstOrNull()
+        return w?.root?.packageName?.toString() ?: rootInActiveWindow?.packageName?.toString()
+    }
+
+    fun appName(pkg: String): String = try {
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+    } catch (_: Exception) {
+        pkg
+    }
+
+    /** Screen rects of the bound app's windows (Private mode masks the rest). */
+    fun windowRects(pkg: String): List<Rect> = appWindows().filter { it.root?.packageName == pkg }.map { w ->
+        Rect().also { w.getBoundsInScreen(it) }
+    }
+
+    /** Screen rects of password fields on screen (masked in frames, never drawn over). */
+    fun secureRects(): List<RectF> {
+        val out = mutableListOf<RectF>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 40 || out.size > 20) return
+            if (n.isPassword) {
+                val r = Rect(); n.getBoundsInScreen(r); out += RectF(r)
+                return
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        for (w in try { windows } catch (_: Throwable) { emptyList() }) {
+            if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION || w.type == AccessibilityWindowInfo.TYPE_SYSTEM) walk(w.root, 0)
+        }
+        return out
+    }
+
+    /** A screenshot through the accessibility service (when screen capture was not allowed). */
+    fun screenshot(timeoutMs: Long = 1500): Bitmap? {
+        val done = CountDownLatch(1)
+        var out: Bitmap? = null
+        takeScreenshot(Display.DEFAULT_DISPLAY, shots, object : TakeScreenshotCallback {
+            override fun onSuccess(result: ScreenshotResult) {
+                try {
+                    val hw = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                    out = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                    hw?.recycle()
+                } finally {
+                    result.hardwareBuffer.close()
+                    done.countDown()
+                }
+            }
+
+            override fun onFailure(errorCode: Int) {
+                done.countDown()
+            }
+        })
+        done.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return out
+    }
+
+    // -------------------------------------------------------------- the tree
+
+    override fun tree(pkg: String?, m: Mapping): List<AxNode> {
+        val (sw, sh) = screenSize()
+        val ws = appWindows()
+        val chosen = if (pkg != null) ws.filter { it.root?.packageName == pkg } else
+            listOfNotNull(ws.firstOrNull { it.isActive } ?: ws.firstOrNull { it.isFocused })
+        val roots = chosen.mapNotNull { w ->
+            val root = w.root ?: return@mapNotNull null
+            val b = Rect().also { w.getBoundsInScreen(it) }
+            // A window smaller than most of the screen is a dialog or a popup.
+            val dialog = b.width() * b.height() < 0.8 * sw * sh
+            convert(root, m, 0, insideControl = false, dialogRoot = dialog)
+        }
+        if (roots.isEmpty()) rootInActiveWindow?.let { r ->
+            if (pkg == null || r.packageName == pkg) return listOfNotNull(convert(r, m, 0, false, false))
+        }
+        return roots
+    }
+
+    private fun roleOf(n: AccessibilityNodeInfo): String {
+        val cls = n.className?.toString().orEmpty()
+        val clickable = n.isClickable || n.isLongClickable
+        return when {
+            n.isEditable || cls.endsWith("EditText") || cls.endsWith("AutoCompleteTextView") -> "field"
+            cls.endsWith("CheckBox") || cls.endsWith("Switch") || cls.endsWith("SwitchCompat") ||
+                cls.endsWith("ToggleButton") || cls.endsWith("SwitchMaterial") ||
+                (n.isCheckable && !cls.endsWith("RadioButton")) -> "checkbox"
+            cls.endsWith("RadioButton") -> "radio"
+            cls.endsWith("Spinner") -> "combobox"
+            cls.endsWith("SeekBar") || cls.endsWith("RatingBar") || cls.endsWith("Slider") -> "slider"
+            cls.endsWith("WebView") -> "document"
+            n.roleDescription()?.contains("tab", true) == true || cls.endsWith("TabView") -> "tab"
+            n.roleDescription()?.contains("link", true) == true -> "link"
+            clickable || cls.endsWith("Button") || cls.endsWith("ImageButton") -> "button"
+            cls.endsWith("ImageView") -> if (n.contentDescription.isNullOrBlank()) "group" else "image"
+            !n.text.isNullOrBlank() -> "text"
+            !n.contentDescription.isNullOrBlank() && n.childCount == 0 -> "text"
+            else -> "group"
+        }
+    }
+
+    private fun AccessibilityNodeInfo.roleDescription(): String? =
+        try { extras?.getCharSequence("AccessibilityNodeInfo.roleDescription")?.toString() } catch (_: Throwable) { null }
+
+    private fun clean(s: CharSequence?, limit: Int = 120): String? =
+        s?.toString()?.replace(Regex("\\s+"), " ")?.trim()?.take(limit)?.ifEmpty { null }
+
+    /** Text inside a clickable container (its visible name), never from password fields. */
+    private fun innerText(n: AccessibilityNodeInfo, depth: Int = 0, acc: StringBuilder = StringBuilder()): String {
+        if (depth > 6 || acc.length > 100) return acc.toString()
+        for (i in 0 until n.childCount) {
+            val c = n.getChild(i) ?: continue
+            if (!c.isVisibleToUser || c.isPassword) continue
+            val t = clean(c.text) ?: clean(c.contentDescription)
+            if (t != null) {
+                if (acc.isNotEmpty()) acc.append(' ')
+                acc.append(t)
+            }
+            innerText(c, depth + 1, acc)
+        }
+        return acc.toString().take(120)
+    }
+
+    private fun convert(n: AccessibilityNodeInfo, m: Mapping, depth: Int, insideControl: Boolean, dialogRoot: Boolean): AxNode? {
+        if (depth > 60) return null
+        if (!n.isVisibleToUser && depth > 0) return null
+        var role = roleOf(n)
+        val control = role != "text" && role != "image" && role != "group"
+        // Text and images inside a button are its name, not elements of their own.
+        if (insideControl && (role == "text" || role == "image")) role = "group"
+        val r = Rect().also { n.getBoundsInScreen(it) }
+        val (x0, y0) = m.toFrame(Pt(r.left.toFloat(), r.top.toFloat()))
+        val (x1, y1) = m.toFrame(Pt(r.right.toFloat(), r.bottom.toFloat()))
+        val text = if (n.isPassword) null else clean(n.text)
+        val desc = clean(n.contentDescription)
+        val showingHint = n.isShowingHintText
+        val title = when {
+            role == "field" -> null
+            text != null -> text
+            desc != null -> desc
+            control -> innerText(n).ifEmpty { null }
+            else -> null
+        }
+        val label = if (role == "field") desc else desc?.takeIf { it != title }
+        val value = when {
+            n.isPassword -> null
+            role == "field" -> if (showingHint) null else text
+            role == "checkbox" || role == "radio" -> if (n.isChecked) "1" else "0"
+            role == "slider" -> n.rangeInfo?.current?.toString()
+            else -> null
+        }
+        val kids = (0 until n.childCount).mapNotNull { i ->
+            n.getChild(i)?.let { convert(it, m, depth + 1, insideControl || control, false) }
+        }
+        return AxNode(
+            role = role,
+            title = title,
+            label = label,
+            placeholder = clean(n.hintText) ?: if (showingHint) text else null,
+            id = n.viewIdResourceName?.substringAfter(":id/")?.take(60),
+            value = value,
+            enabled = n.isEnabled,
+            secure = n.isPassword,
+            owner = n.packageName?.toString(),
+            rect = intArrayOf(x0, y0, max(0, x1 - x0), max(0, y1 - y0)),
+            dialog = dialogRoot || n.paneTitle != null && depth > 0,
+            children = kids,
+            handle = n,
+        )
+    }
+
+    override fun focus(pkg: String?): AxFocus? {
+        val f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
+        if (pkg != null && f.packageName != pkg) return null
+        val role = roleOf(f)
+        val title = clean(f.hintText) ?: clean(f.contentDescription) ?: f.viewIdResourceName?.substringAfter(":id/") ?: ""
+        return AxFocus(role, title.take(80), if (f.isPassword) "secure" else null)
+    }
+
+    // ------------------------------------------------------- element actions
+
+    override fun axAct(element: AxElement, action: AxAction, pkg: String?): String {
+        val node = element.handle as? AccessibilityNodeInfo ?: throw LineError("stale_target")
+        if (!node.refresh()) throw LineError("stale_target")
+        if (pkg != null && node.packageName != pkg) throw LineError("off_target_element")
+        when (action) {
+            AxAction.Press -> {
+                var n: AccessibilityNodeInfo? = node
+                var hops = 0
+                while (n != null && !n.isClickable && hops < 4) { n = n.parent; hops++ }
+                if (n != null && n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "ax"
+                // No click action: tap its centre.
+                val r = Rect().also { node.getBoundsInScreen(it) }
+                return perform(Touch.Tap(Pt(r.exactCenterX(), r.exactCenterY()), 1), Mode.DRIVE, pkg)
+            }
+            AxAction.Focus -> {
+                if (node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
+                    node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)) return "ax"
+                throw LineError("bad_command: this element cannot take focus")
+            }
+            is AxAction.Insert -> {
+                if (!node.isEditable) throw LineError("bad_command: element is not a text field")
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                insert(node, action.text)
+                return "ax"
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- touches
+
+    private fun requireFront(pkg: String?) {
+        if (pkg == null) return
+        val front = frontPackage()
+        if (front != pkg) {
+            throw LineError("off_target_window: ${appName(pkg)} is not on screen, and in Private mode Freefall acts only in it")
+        }
+    }
+
+    override fun perform(touch: Touch, mode: Mode, pkg: String?): String {
+        if (mode.postsNothing) return "dry-run"
+        // A stop moments ago also stops the rest of the line it interrupted.
+        if (System.currentTimeMillis() - cancelledAt < 600) throw LineError("bad_command: interrupted by the user")
+        cancelled.set(false)
+        return when (touch) {
+            is Touch.Tap -> {
+                requireFront(pkg)
+                val g = GestureDescription.Builder()
+                for (i in 0 until touch.count) g.addStroke(GestureDescription.StrokeDescription(point(touch.at), i * 140L, 45L))
+                gesture(g.build(), touch.count * 140L + 60)
+                "gesture"
+            }
+            is Touch.LongPress -> {
+                requireFront(pkg)
+                gesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(point(touch.at), 0, touch.ms)).build(), touch.ms)
+                "gesture"
+            }
+            is Touch.Swipe -> { requireFront(pkg); swipe(touch); "gesture" }
+            is Touch.Down -> {
+                requireFront(pkg)
+                val s = GestureDescription.StrokeDescription(point(touch.at), 0, 60, true)
+                gesture(GestureDescription.Builder().addStroke(s).build(), 60)
+                heldStroke = s; heldAt = touch.at
+                "gesture"
+            }
+            is Touch.MoveHeld -> {
+                val prev = heldStroke ?: throw LineError("bad_command: no finger is held")
+                val from = heldAt!!
+                val ms = (hypot(touch.to.x - from.x, touch.to.y - from.y) / 1.2f).toLong().coerceIn(80, 2000)
+                val s = prev.continueStroke(Path().apply { moveTo(from.x, from.y); lineTo(touch.to.x, touch.to.y) }, 0, ms, true)
+                gesture(GestureDescription.Builder().addStroke(s).build(), ms)
+                heldStroke = s; heldAt = touch.to
+                "gesture"
+            }
+            Touch.Up -> { lift(); "gesture" }
+            is Touch.Key -> key(touch.action, pkg)
+            is Touch.TypeText -> {
+                requireFront(pkg)
+                val f = focusedField(pkg)
+                insert(f, touch.text)
+                "ime"
+            }
+            is Touch.Pause -> { Thread.sleep(touch.ms); "noop" }
+        }
+    }
+
+    private fun point(p: Pt) = Path().apply { moveTo(p.x.coerceAtLeast(0f), p.y.coerceAtLeast(0f)) }
+
+    private fun swipe(t: Touch.Swipe) {
+        val a = t.path.first()
+        val path = Path().apply {
+            moveTo(a.x, a.y)
+            t.path.drop(1).forEach { lineTo(it.x, it.y) }
+        }
+        val end = t.path.last()
+        try {
+            var s: GestureDescription.StrokeDescription? = null
+            if (t.pressMs > 0) {
+                s = GestureDescription.StrokeDescription(point(a), 0, t.pressMs, true)
+                gesture(GestureDescription.Builder().addStroke(s).build(), t.pressMs)
+                s = s.continueStroke(path, 0, t.ms, t.holdMs > 0)
+            } else {
+                s = GestureDescription.StrokeDescription(path, 0, t.ms, t.holdMs > 0)
+            }
+            gesture(GestureDescription.Builder().addStroke(s).build(), t.ms)
+            if (t.holdMs > 0 && !cancelled.get()) {
+                val hold = s.continueStroke(point(end), 0, t.holdMs, false)
+                gesture(GestureDescription.Builder().addStroke(hold).build(), t.holdMs)
+            }
+        } catch (e: LineError) {
+            if (cancelled.get()) throw e
+            // Some phones refuse continued strokes: one plain stroke instead.
+            val plain = Path().apply { moveTo(a.x, a.y); t.path.drop(1).forEach { lineTo(it.x, it.y) } }
+            gesture(GestureDescription.Builder().addStroke(
+                GestureDescription.StrokeDescription(plain, 0, t.pressMs + t.ms + t.holdMs)).build(), t.pressMs + t.ms + t.holdMs)
+        }
+    }
+
+    private fun lift() {
+        val prev = heldStroke ?: return
+        val at = heldAt ?: return
+        heldStroke = null; heldAt = null
+        try {
+            gesture(GestureDescription.Builder().addStroke(prev.continueStroke(point(at), 0, 40, false)).build(), 40, force = true)
+        } catch (_: LineError) {
+            // Cancelled by the system: the finger is up anyway.
+        }
+    }
+
+    /** Dispatch and wait for the gesture to finish. Throws when the system cancelled it. */
+    private fun gesture(g: GestureDescription, ms: Long, force: Boolean = false) {
+        if (!force && cancelled.get()) throw LineError("bad_command: interrupted by the user")
+        val o = overlay
+        o?.ownGesture(ms)
+        val done = CountDownLatch(1)
+        var ok = false
+        val sent = dispatchGesture(g, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) { ok = true; done.countDown() }
+            override fun onCancelled(gestureDescription: GestureDescription?) { done.countDown() }
+        }, null)
+        try {
+            if (!sent) throw LineError("bad_command: Android refused the gesture")
+            if (!done.await(ms + 3000, TimeUnit.MILLISECONDS)) throw LineError("bad_command: the gesture did not finish")
+            if (!ok) throw LineError("bad_command: the gesture was interrupted")
+        } finally {
+            o?.ownGestureDone()
+        }
+    }
+
+    override fun releaseAll(): List<String> {
+        if (heldStroke == null) return emptyList()
+        lift()
+        return listOf("mouse_left")
+    }
+
+    override fun cancel() {
+        // Android cannot take back a gesture in flight: the next step of the
+        // line does not start, and the session lifts a held finger (releaseAll).
+        cancelledAt = System.currentTimeMillis()
+        cancelled.set(true)
+    }
+
+    // ------------------------------------------------------------------ keys
+
+    private fun focusedField(pkg: String?): AccessibilityNodeInfo {
+        val f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (f == null || !f.isEditable) throw LineError("bad_command: no text field has focus; tap the field first")
+        if (pkg != null && f.packageName != pkg) throw LineError("off_target_element")
+        return f
+    }
+
+    private fun currentText(f: AccessibilityNodeInfo): String =
+        if (f.isShowingHintText || f.isPassword) "" else f.text?.toString().orEmpty()
+
+    private fun setText(f: AccessibilityNodeInfo, text: String, cursor: Int) {
+        val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+        if (!f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            throw LineError("bad_command: this text field does not take text from Freefall")
+        }
+        select(f, cursor, cursor)
+    }
+
+    private fun select(f: AccessibilityNodeInfo, start: Int, end: Int) {
+        val args = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, end)
+        }
+        f.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+    }
+
+    /** Type into a field at its cursor (replacing a selection). Newlines press enter in one-line fields. */
+    private fun insert(f: AccessibilityNodeInfo, text: String) {
+        val parts = text.split('\n')
+        parts.forEachIndexed { i, part ->
+            if (part.isNotEmpty()) insertPlain(f, part)
+            if (i < parts.size - 1) {
+                if (f.isMultiLine) insertPlain(f, "\n") else enter(f)
+            }
+        }
+    }
+
+    private fun insertPlain(f: AccessibilityNodeInfo, s: String) {
+        f.refresh()
+        if (f.isPassword) {
+            // A password's characters cannot be read back: the typed text replaces it.
+            setText(f, s, s.length)
+            return
+        }
+        val cur = currentText(f)
+        var a = f.textSelectionStart
+        var b = f.textSelectionEnd
+        if (a < 0 || b < 0 || a > cur.length || b > cur.length) { a = cur.length; b = cur.length }
+        if (a > b) { val t = a; a = b; b = t }
+        val out = cur.substring(0, a) + s + cur.substring(b)
+        setText(f, out, a + s.length)
+    }
+
+    private fun enter(f: AccessibilityNodeInfo) {
+        if (f.performAction(AccessibilityAction.ACTION_IME_ENTER.id)) return
+        if (f.isMultiLine) { insertPlain(f, "\n"); return }
+        throw LineError("bad_command: this field has no enter action; tap its send or search button")
+    }
+
+    private fun key(k: KeyAction, pkg: String?): String {
+        when (k) {
+            is KeyAction.System -> {
+                val action = when (k.action) {
+                    KeyAction.Global.BACK -> GLOBAL_ACTION_BACK
+                    KeyAction.Global.HOME -> GLOBAL_ACTION_HOME
+                    KeyAction.Global.RECENTS -> GLOBAL_ACTION_RECENTS
+                    KeyAction.Global.NOTIFICATIONS -> GLOBAL_ACTION_NOTIFICATIONS
+                    KeyAction.Global.QUICK_SETTINGS -> GLOBAL_ACTION_QUICK_SETTINGS
+                }
+                if (k.action == KeyAction.Global.BACK) requireFront(pkg)
+                if (!performGlobalAction(action)) throw LineError("bad_command: Android refused $k")
+                return "global-action"
+            }
+            is KeyAction.Text -> {
+                requireFront(pkg)
+                val f = focusedField(pkg)
+                f.refresh()
+                val cur = currentText(f)
+                var a = f.textSelectionStart.coerceIn(0, cur.length)
+                var b = f.textSelectionEnd.coerceIn(0, cur.length)
+                if (f.textSelectionStart < 0) { a = cur.length; b = cur.length }
+                if (a > b) { val t = a; a = b; b = t }
+                when (k.action) {
+                    KeyAction.Edit.ENTER -> enter(f)
+                    KeyAction.Edit.BACKSPACE -> when {
+                        f.isPassword -> setText(f, "", 0)
+                        a != b -> setText(f, cur.substring(0, a) + cur.substring(b), a)
+                        a > 0 -> {
+                            val start = cur.offsetByCodePoints(a, -1)
+                            setText(f, cur.substring(0, start) + cur.substring(a), start)
+                        }
+                    }
+                    KeyAction.Edit.FORWARD_DELETE -> when {
+                        a != b -> setText(f, cur.substring(0, a) + cur.substring(b), a)
+                        a < cur.length -> setText(f, cur.substring(0, a) + cur.substring(cur.offsetByCodePoints(a, 1)), a)
+                    }
+                    KeyAction.Edit.SELECT_ALL -> select(f, 0, cur.length)
+                    KeyAction.Edit.COPY -> if (!f.performAction(AccessibilityNodeInfo.ACTION_COPY)) throw LineError("bad_command: nothing to copy")
+                    KeyAction.Edit.CUT -> if (!f.performAction(AccessibilityNodeInfo.ACTION_CUT)) throw LineError("bad_command: nothing to cut")
+                    KeyAction.Edit.PASTE -> if (!f.performAction(AccessibilityNodeInfo.ACTION_PASTE)) throw LineError("bad_command: nothing to paste")
+                }
+                return "ime"
+            }
+            is KeyAction.Cursor -> {
+                requireFront(pkg)
+                val f = focusedField(pkg)
+                val gran = if (k.dir == KeyAction.Dir.UP || k.dir == KeyAction.Dir.DOWN)
+                    AccessibilityNodeInfo.MOVEMENT_GRANULARITY_LINE else AccessibilityNodeInfo.MOVEMENT_GRANULARITY_CHARACTER
+                val forward = k.dir == KeyAction.Dir.RIGHT || k.dir == KeyAction.Dir.DOWN
+                val args = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT, gran)
+                    putBoolean(AccessibilityNodeInfo.ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, false)
+                }
+                val act = if (forward) AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY
+                else AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY
+                if (!f.performAction(act, args)) throw LineError("bad_command: the cursor cannot move further")
+                return "ime"
+            }
+            is KeyAction.Focus -> {
+                requireFront(pkg)
+                val f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: throw LineError("bad_command: nothing has focus")
+                val next = f.focusSearch(if (k.forward) View.FOCUS_FORWARD else View.FOCUS_BACKWARD)
+                    ?: throw LineError("bad_command: no next field")
+                next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                if (next.isEditable) next.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                return "ax"
+            }
+            is KeyAction.Page -> {
+                requireFront(pkg)
+                val (w, h) = screenSize()
+                val a = Pt(w / 2f, h * (if (k.down) 0.78f else 0.22f))
+                val b = Pt(w / 2f, h * (if (k.down) 0.22f else 0.78f))
+                swipe(Touch.Swipe(listOf(a, b), 350, 120))
+                return "gesture"
+            }
+            is KeyAction.Insert -> {
+                requireFront(pkg)
+                insert(focusedField(pkg), k.text)
+                return "ime"
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ open, copy
+
+    override fun open(target: String, pkg: String?): String {
+        val t = target.trim()
+        val looksLikeUrl = !t.contains(' ') && (t.startsWith("http://") || t.startsWith("https://") ||
+            Regex("^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+(/.*)?$").matches(t))
+        if (looksLikeUrl) {
+            if (pkg != null) throw LineError("off_target_app: in Private mode Freefall stays in ${appName(pkg)}")
+            val uri = Uri.parse(if (t.startsWith("http")) t else "https://$t")
+            if (uri.scheme != "https" && uri.scheme != "http") throw LineError("bad_command: only web addresses open")
+            startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return "intent"
+        }
+        val pm = packageManager
+        val launchers = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), PackageManager.MATCH_ALL)
+        val name = t.lowercase()
+        val match = launchers.firstOrNull { it.loadLabel(pm).toString().lowercase() == name }
+            ?: launchers.firstOrNull { it.loadLabel(pm).toString().lowercase().startsWith(name) }
+            ?: launchers.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(name) }
+            ?: throw LineError("bad_command: no app named \"$t\" on this phone")
+        val found = match.activityInfo.packageName
+        if (pkg != null && found != pkg) throw LineError("off_target_app: in Private mode Freefall stays in ${appName(pkg)}")
+        val intent = pm.getLaunchIntentForPackage(found) ?: throw LineError("bad_command: ${match.loadLabel(pm)} cannot be opened")
+        startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
+        return "launcher"
+    }
+
+    override fun copyImage(png: ByteArray): String {
+        val dir = File(cacheDir, "clips").apply { mkdirs() }
+        val f = File(dir, "freefall-${System.currentTimeMillis()}.png")
+        dir.listFiles()?.filter { it.name != f.name }?.forEach { it.delete() }
+        f.writeBytes(png)
+        val uri = FileProvider.getUriForFile(this, "$packageName.files", f)
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newUri(contentResolver, "Freefall image", uri))
+        return "clipboard"
+    }
+}

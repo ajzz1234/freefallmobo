@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Freefall</string>
+    <string name="accessibility_label">Freefall agent</string>
+    <string name="accessibility_description">Lets Freefall read the controls on screen, tap, swipe and type for the requests you give it, and draw its pointer and answers over other apps. It acts only while a request you started runs. Press volume down twice, or tap Stop, to stop it at once. Your screen goes only to the model provider you chose in Freefall.</string>
+</resources>

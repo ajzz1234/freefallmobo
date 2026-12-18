@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A companion dot falling along a curve: Freefall's pointer. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#00000000" android:strokeColor="#FFFFFF" android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M34,36 C46,36 52,44 54,54" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M54,50 L74,58 L63,62 L67,74 L61,76 L57,64 L49,71 Z" />
+</vector>

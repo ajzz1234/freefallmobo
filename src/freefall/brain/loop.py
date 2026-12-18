@@ -21,6 +21,7 @@ from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
+from ..act.keys import ANDROID_KEYS
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
@@ -279,7 +280,31 @@ GLOBAL_COMBOS = {
         {"option", "shift", "tab"},
         {"option", "f2"},
     ],
+    # Android system navigation leaves the app in front (home screen, app
+    # switcher, notification shade): refused where the work stays in one app.
+    "android": [
+        {"home"},
+        {"recents"},
+        {"notifications"},
+        {"quicksettings"},
+    ],
 }
+
+
+def foreign_key(cmd: Command, platform: str | None = None) -> str | None:
+    """Why a key line names a key this platform does not have, else None:
+    the Android system keys (back, recents, notifications, quicksettings)
+    exist only for the Android client."""
+    if cmd.verb == "press":
+        keys = set(cmd.args.get("keys") or [])
+    elif cmd.verb in ("hold", "release"):
+        keys = {cmd.args.get("key")}
+    else:
+        return None
+    if resolve_platform(platform) == "android" or not keys & ANDROID_KEYS:
+        return None
+    names = ", ".join(sorted(keys & ANDROID_KEYS))
+    return f"{names} is an Android key, and this computer is not an Android phone"
 
 
 # macOS screenshot chords: cmd+shift+3/4/5 save or (with control) copy
@@ -666,7 +691,11 @@ class Brain:
             and (self._refused_turn or private_drive_shortcut(cmd, self.cfg.platform))
         ):
             return True
-        if not self.cfg.guide and not self._releasing and (self._refused_turn or self._type_too_long(cmd)):
+        if (
+            not self.cfg.guide
+            and not self._releasing
+            and (self._refused_turn or self._type_too_long(cmd) or foreign_key(cmd, self.cfg.platform))
+        ):
             return True  # a type line too long for this backend, and the rest of its turn
         return self.cfg.guide and cmd.verb not in GUIDE_VERBS
 
@@ -711,6 +740,13 @@ class Brain:
                     self._log("type_too_long", chars=n)
                     self._finish_timing(timing)
                     return
+                if (why := foreign_key(cmd, self.cfg.platform)) is not None:
+                    self.confirmed.append(f"{cmd.as_written} (refused: not this platform's key)")
+                    self.feedback.append(f"{cmd.as_written} refused: {why}. The rest of that turn was skipped.")
+                    self.print(f"  REFUSED {cmd.raw}: not this platform's key")
+                    self._log("foreign_key_refused", line=cmd.raw)
+                    self._finish_timing(timing)
+                    return
                 if self.cfg.private_drive:
                     self.confirmed.append(f"{cmd.as_written} (refused: private mode)")
                     if resolve_platform(self.cfg.platform) == "macos":
@@ -729,7 +765,7 @@ class Brain:
                     self._finish_timing(timing)
                     return
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
-                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
+                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) in ("macos", "android")
                 how = (
                     'To launch or switch to an app write open "App Name".'
                     if can_open

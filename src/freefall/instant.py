@@ -144,7 +144,31 @@ def is_browser(app: str | None) -> bool:
     return name in _BROWSER_NAMES or bool(_BROWSER_FAMILY.match(name))
 
 
+# The keys the Android client can press (its accessibility service's global
+# and text-field actions). Other shortcuts go to the model there.
+ANDROID_PRESSABLE = frozenset(
+    {"back", "home", "recents", "notifications", "quicksettings", "return", "delete", "forwarddelete", "escape",
+     "tab", "space", "left", "right", "up", "down", "pageup", "pagedown"}
+)
+ANDROID_CHORDS = frozenset({("control", "a"), ("control", "c"), ("control", "x"), ("control", "v")})
+
+
+# Android system navigation in plain words (platform "android" only).
+_ANDROID_NAV = re.compile(
+    r"^(?:(?P<home>(?:go\s+)?(?:to\s+(?:the\s+)?)?home(?:\s+screen)?)"
+    r"|(?P<recents>(?:show\s+|open\s+)?(?:the\s+)?(?:recent\s+apps|recents|app\s+switcher))"
+    r"|(?P<notifications>(?:show\s+|open\s+|pull\s+down\s+)?(?:the\s+|my\s+)?notifications))$"
+)
+
+
+def android_pressable(keys) -> bool:
+    keys = tuple(keys)
+    return (len(keys) == 1 and keys[0] in ANDROID_PRESSABLE) or keys in ANDROID_CHORDS
+
+
 def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
+    if resolve_platform(platform) == "android":
+        return ("back",) if name == "back" else ()
     mac = resolve_platform(platform) == "macos"
     if name == "back":
         return ("cmd", "[") if mac else ("alt", "left")
@@ -253,13 +277,21 @@ def match(
         # Dictation and some keyboards send decomposed accents ("atra" plus a
         # combining acute), which the phrases below never match. Normalise
         # only this copy: the text that gets typed must stay as it was sent.
-        m = _SHORTCUT.match(unicodedata.normalize("NFC", low).lstrip("¡¿").strip())
+        normal = unicodedata.normalize("NFC", low).lstrip("¡¿").strip()
+        on_android = resolve_platform(platform) == "android"
+        if on_android and (nav := _ANDROID_NAV.match(normal)):
+            return Intent("press", keys=(nav.lastgroup,))
+        m = _SHORTCUT.match(normal)
         if m and m.lastgroup:
-            if m.lastgroup in BROWSER_ONLY and not is_browser(app):
+            # Android's back works in every app, not only in a browser.
+            if m.lastgroup in BROWSER_ONLY and not is_browser(app) and not (on_android and m.lastgroup == "back"):
                 # Not here, and not as anything else either: "open the find
                 # bar" must not become `open "find bar"`.
                 return None
-            return Intent("press", keys=_shortcut_keys(m.lastgroup, platform))
+            keys = _shortcut_keys(m.lastgroup, platform)
+            if not keys:
+                return None  # no such key on this platform: the model does it
+            return Intent("press", keys=keys)
 
     if verb == "type" and rest:
         q = _quoted(rest)
@@ -327,13 +359,18 @@ def match(
             return None  # a bare "another" means nothing without a scroll just before
         return Intent("scroll", pages=1.0)
 
+    android = resolve_platform(platform) == "android"
     m = _TAB.match(low)
     if m:
+        if android:
+            return None
         keys = ("control", "tab") if m.group(1) == "next" else ("control", "shift", "tab")
         return Intent("press", keys=keys)
 
     m = _ZOOM.match(low)
     if m:
+        if android:
+            return None
         shortcut = "cmd" if resolve_platform(platform) == "macos" else "control"  # ctrl on Windows and Linux
         return Intent("press", keys=(shortcut, "=") if m.group(1) == "in" else (shortcut, "-"))
 
@@ -344,7 +381,7 @@ def match(
         if not words or len(words) > 5:
             return None
         keys = parse_combo("+".join(words))
-        if keys is None:
+        if keys is None or (android and not android_pressable(keys)):
             return None
         return Intent("press", keys=tuple(keys))
 

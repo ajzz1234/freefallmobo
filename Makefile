@@ -22,6 +22,8 @@ help:
 	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make check-windows  type-check the real Windows backends from any OS (rustup target add x86_64-pc-windows-msvc)"
 	@echo "make check-linux type-check the Linux client for x86_64 Linux from any OS (rustup target)"
+	@echo "make apk         Android app (clients/android): debug APK with the brain inside (needs ANDROID_HOME)"
+	@echo "make test-android Android JVM tests and lint (needs ANDROID_HOME)"
 	@echo "make ci          the merge gate: lint, schema, tests with coverage, Rust, Swift, security (what CI runs)"
 	@echo "make fmt         format Python (ruff) and Rust (cargo fmt), and apply safe lint fixes"
 	@echo "make clean       remove .venv and build output"
@@ -156,6 +158,20 @@ check-linux:
 # Linux only: Xvfb, at-spi2-core and the GTK fixture (clients/linux/scripts/e2e.sh).
 e2e-linux: venv
 	FREEFALL_PYTHON=$(abspath $(PY)) clients/linux/scripts/e2e.sh
+
+# Android (clients/android/README.md). Needs ANDROID_HOME and a Python 3.13 for Chaquopy
+# (FREEFALL_BUILD_PYTHON, default python3.13). The tests drive the real brain from .venv.
+ANDROID := clients/android
+.PHONY: apk test-android screenshots-android
+apk:
+	cd $(ANDROID) && ./gradlew --no-daemon :app:assembleDebug
+
+test-android: venv
+	cd $(ANDROID) && FREEFALL_PYTHON=$(abspath $(PY)) ./gradlew --no-daemon -Pfreefall.jvmTestsOnly=true :app:testDebugUnitTest :app:lintDebug
+
+# Renders the screens on the JVM and compares them with app/src/test/snapshots.
+screenshots-android:
+	cd $(ANDROID) && ./gradlew --no-daemon -Pfreefall.jvmTestsOnly=true -Pfreefall.screenshots=true :app:verifyPaparazziDebug
 
 # Linux x86_64 only: builds .scratch/appimage/Freefall-x86_64.AppImage. Never publishes.
 appimage-linux:
