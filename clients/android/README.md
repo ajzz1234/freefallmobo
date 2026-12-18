@@ -28,10 +28,13 @@ phone's Python packages from PyPI and from chaquo.com (Pillow). Install with
 2. Turn on **Freefall** in Settings › Accessibility. That is how it reads the
    screen's controls and taps, types and scrolls.
 3. Tap **Start** and allow screen capture (once per start; Android asks
-   every time). A bubble stays on top of other apps: tap it to come back,
-   tap 🎙 and speak (it sends after a pause; or hold it and let go), ■ to stop.
+   every time). A frosted glass pill stays on top of other apps: tap its
+   status to come back, tap the mic and speak (it sends after a pause; or hold
+   it and let go), ■ to stop and ▶ to resume the stopped task. Freefall's
+   replies and errors also show in small text under it, so a muted phone
+   still shows what it said (tap the text to hide it).
 
-Stop at once: **■** on the bubble, **Stop** in the notification, or
+Stop at once: **■** on the pill, **Stop** in the notification, or
 **volume down twice** within a second (once interrupts the current step,
 like Esc on the computer; Settings can turn this off). In Phone mode,
 touching the screen yourself while it acts also interrupts it (you take
@@ -44,7 +47,21 @@ over). **Quit** in the notification ends the session and the brain.
 | dry-run | Dry run | Plans and draws what it would do; touches nothing. Always the mode of Demo. |
 | guide | Guide | Explains, points and draws on top of your screen; never taps. |
 | background | One app | Acts only in the app you pick (Private mode), only while that app is in front: frames show only its windows (the rest is black), the element table holds only its controls, and every action is refused if another app comes in front. Android has no input that reaches an app behind another one, so unlike on the computer it does **not** act while you use something else. |
-| drive | Phone | Uses the whole phone like you would. Needs the consent the app asks for once. Asks before sending, buying or deleting (confirm card on top of the screen). |
+| drive | Phone | Uses the whole phone like you would. Needs the consent the app asks for once. With **Ask before acting** on, asks before sending, buying, deleting, or pressing Enter or typing where it cannot tell what has focus (confirm card on top of the screen). |
+
+**Ask before acting** (Home, under the modes, and Settings): off is full
+control: nothing is asked any more, except quitting or closing an app; the
+brain's deny rules (destructive shell commands and the like) still refuse.
+**Always allow** on a confirm card turns it off too. The setting is read when
+a session starts, so it applies as soon as the current task ends.
+
+Search boxes and browser address bars are reported to the brain as search
+fields (from the view's class or resource id, never from visible text), so
+Enter there searches without asking; Enter in any other text field asks.
+
+Diagnostics has **Test controls** (Home, Recents, Back straight through the
+accessibility service) and **Test typing**, with no model or key, and its
+log lists every action with what it did or why it failed.
 
 The app never widens a mode: Phone without consent falls back to One app
 when an app is picked, else to Dry run; One app without an app falls back to

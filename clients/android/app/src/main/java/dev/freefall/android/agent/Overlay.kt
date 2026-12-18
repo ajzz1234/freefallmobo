@@ -27,13 +27,17 @@ import kotlin.math.abs
 /** What the overlay's buttons do (the controller). */
 interface OverlayActions {
     fun stopPressed()
+    /** Resume on the pill after a stop. */
+    fun resumePressed()
     fun talkDown()
     fun talkUp()
     fun openApp()
     fun answerInsert(text: String)
     fun drawingsCleared(ids: List<String>)
-    /** A touch the agent did not make (user takeover). */
+    /** A touch the agent did not make, on another app (user takeover). */
     fun userTouch()
+    /** "Always allow" on a confirmation: stop asking (confirmations off). */
+    fun alwaysAllow() {}
 }
 
 /**
@@ -50,10 +54,9 @@ class Overlay(private val ctx: Context, private val actions: OverlayActions) {
     private fun dp(v: Float) = (v * density).toInt()
 
     private var layer: DrawLayer? = null
-    private var bubble: LinearLayout? = null
+    private var bubble: BubbleView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
-    private var status: TextView? = null
-    private var mic: Button? = null
+    private val hideReply = Runnable { bubble?.setReply(null) }
     private var card: View? = null
     private var answer: View? = null
     private var watcher: View? = null
@@ -141,7 +144,14 @@ class Overlay(private val ctx: Context, private val actions: OverlayActions) {
             gravity = Gravity.TOP or Gravity.START
         }
         v.setOnTouchListener { _, e ->
-            if (e.actionMasked == MotionEvent.ACTION_OUTSIDE && System.currentTimeMillis() > ownTouchUntil) actions.userTouch()
+            // Android zeroes the coordinates of an outside touch that lands in
+            // another app's window; a touch on one of Freefall's own windows
+            // (the bubble, Allow on a confirmation, the app itself) keeps them.
+            // Only the first is the user taking over.
+            val otherApp = e.x == 0f && e.y == 0f
+            if (e.actionMasked == MotionEvent.ACTION_OUTSIDE && otherApp && System.currentTimeMillis() > ownTouchUntil) {
+                actions.userTouch()
+            }
             false
         }
         wm.addView(v, p)
@@ -150,55 +160,21 @@ class Overlay(private val ctx: Context, private val actions: OverlayActions) {
 
     // ---------------------------------------------------------------- bubble
 
-    @SuppressLint("ClickableViewAccessibility", "SetTextI18n")
+    @SuppressLint("ClickableViewAccessibility")
     private fun addBubble() {
-        val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = glass(28f)
-            setPadding(dp(12f), dp(6f), dp(6f), dp(6f))
-            elevation = 8 * density
-        }
-        val dotView = View(ctx).apply { background = pill(0xFFF7B6F2.toInt(), 6f) }
-        row.addView(dotView, LinearLayout.LayoutParams(dp(10f), dp(10f)).apply { marginEnd = dp(8f) })
-        val label = TextView(ctx).apply {
-            text = "Freefall"; setTextColor(Color.WHITE); textSize = 13f; maxWidth = dp(180f); isSingleLine = true
-        }
-        row.addView(label)
-        val micB = Button(ctx).apply {
-            text = "🎙"; textSize = 15f; minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
-            background = pill(0xFFE9DDFF.toInt(), 18f); setTextColor(0xFF4D3D75.toInt())
-            setOnTouchListener { v, e ->
-                when (e.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.background = pill(0xFFF7B6F2.toInt(), 12f)
-                        v.animate().scaleX(1.12f).scaleY(1.12f).setDuration(160).start()
-                        actions.talkDown()
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.background = pill(0xFFE9DDFF.toInt(), 18f)
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(200).start()
-                        actions.talkUp()
-                    }
-                }
-                true
-            }
-        }
-        row.addView(micB, LinearLayout.LayoutParams(dp(40f), dp(36f)).apply { marginStart = dp(8f) })
-        val stop = Button(ctx).apply {
-            text = "■"; textSize = 14f; minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
-            background = pill(0xFFBA1A1A.toInt(), 14f); setTextColor(Color.WHITE)
-            contentDescription = "Stop"
-            setOnClickListener { actions.stopPressed() }
-        }
-        row.addView(stop, LinearLayout.LayoutParams(dp(40f), dp(36f)).apply { marginStart = dp(6f) })
+        val view = BubbleView(ctx, object : BubbleView.Actions {
+            override fun talkDown() = actions.talkDown()
+            override fun talkUp() = actions.talkUp()
+            override fun stopPressed() = actions.stopPressed()
+            override fun resumePressed() = actions.resumePressed()
+        })
         val p = params(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, true).apply {
             gravity = Gravity.TOP or Gravity.START
             x = dp(12f); y = dp(80f)
         }
-        // Drag the bubble by its label; a tap opens the app.
+        // Drag the pill by its status; a tap there opens the app, a tap on the reply hides it.
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
-        label.setOnTouchListener { _, e ->
+        val drag = View.OnTouchListener { v, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> { downX = e.rawX; downY = e.rawY; startX = p.x; startY = p.y; moved = false }
                 MotionEvent.ACTION_MOVE -> {
@@ -206,15 +182,21 @@ class Overlay(private val ctx: Context, private val actions: OverlayActions) {
                     if (abs(dx) + abs(dy) > dp(6f)) moved = true
                     if (moved) {
                         p.x = startX + dx.toInt(); p.y = startY + dy.toInt()
-                        runCatching { wm.updateViewLayout(row, p) }
+                        runCatching { wm.updateViewLayout(view, p) }
                     }
                 }
-                MotionEvent.ACTION_UP -> if (!moved) actions.openApp() else snapToEdge(row, p)
+                MotionEvent.ACTION_UP -> when {
+                    moved -> snapToEdge(view, p)
+                    v === view.handle -> actions.openApp()
+                    else -> { main.removeCallbacks(hideReply); view.setReply(null) }
+                }
             }
             true
         }
-        wm.addView(row, p)
-        bubble = row; bubbleParams = p; status = label; mic = micB
+        view.handle.setOnTouchListener(drag)
+        view.setOnTouchListener(drag)
+        wm.addView(view, p)
+        bubble = view; bubbleParams = p
     }
 
     /** After a drag the bubble glides to the nearer side, clear of the bars. */
@@ -235,11 +217,28 @@ class Overlay(private val ctx: Context, private val actions: OverlayActions) {
     }
 
     private fun removeBubble() {
+        main.removeCallbacks(hideReply)
         bubble?.let { runCatching { wm.removeView(it) } }
-        bubble = null; bubbleParams = null; status = null; mic = null
+        bubble = null; bubbleParams = null
     }
 
-    fun status(text: String) = ui { status?.text = text }
+    fun status(text: String) = ui { bubble?.setStatus(text) }
+
+    /** The dot and the Stop / Resume button. */
+    fun state(s: BubbleView.State) = ui { bubble?.setState(s) }
+
+    fun talking(on: Boolean) = ui { bubble?.setTalking(on) }
+
+    /**
+     * What Freefall said, in small text under the status (for a muted phone).
+     * It stays long enough to read, then folds away; a tap on it hides it.
+     */
+    fun reply(text: String) = ui {
+        val b = bubble ?: return@ui
+        b.setReply(text)
+        main.removeCallbacks(hideReply)
+        main.postDelayed(hideReply, (5000L + 70L * text.length).coerceAtMost(25_000L))
+    }
 
     /**
      * Agent gestures must reach the app, never Freefall's own buttons: while
@@ -333,6 +332,11 @@ class Overlay(private val ctx: Context, private val actions: OverlayActions) {
         buttons.addView(pillButton("Allow", 0xFFF7B6F2.toInt(), 0xFF4A1747.toInt()) { answer(true) },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(48f)))
         box.addView(buttons)
+        // Full control: allow this one and stop asking (Settings › Ask before acting turns it back on).
+        box.addView(pillButton("Always allow · stop asking", 0x00000000, 0xFF65558F.toInt()) {
+            if (!answered) actions.alwaysAllow()
+            answer(true)
+        }.apply { textSize = 13f }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40f)).apply { topMargin = dp(6f) })
         val p = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT, true).apply {
             gravity = Gravity.BOTTOM
             horizontalMargin = 0.03f

@@ -33,12 +33,16 @@ class ClientSessionTest {
     class FakeDevice : Device {
         val performed = CopyOnWriteArrayList<Touch>()
         val acted = CopyOnWriteArrayList<Pair<AxElement, AxAction>>()
+        val axOnly = CopyOnWriteArrayList<Boolean>()
+        var focused: AxFocus? = null
         val opened = CopyOnWriteArrayList<String>()
         var nodes: List<AxNode> = emptyList()
         var cancels = 0
         override fun tree(pkg: String?, m: Mapping) = nodes
-        override fun axAct(element: AxElement, action: AxAction, pkg: String?): String {
+        override fun focus(pkg: String?): AxFocus? = focused
+        override fun axAct(element: AxElement, action: AxAction, pkg: String?, axOnly: Boolean): String {
             acted += element to action
+            this.axOnly += axOnly
             return "ax-press"
         }
         override fun perform(touch: Touch, mode: Mode, pkg: String?): String {
@@ -205,13 +209,57 @@ class ClientSessionTest {
         assertEquals("Send", els.getJSONObject(0).getString("title"))
         s.onText(
             commands("press #1", "press home", mode = Mode.BACKGROUND) { i, c ->
-                if (i == 0) c.put("element", JSONObject().put("table", table.getString("table")).put("n", 1))
+                if (i == 0) c.put("element", JSONObject().put("table", table.getString("table")).put("n", 1)).put("ax_only", true)
             },
         )
         val r = results(t)
         assertTrue(r.getJSONObject(0).toString(), r.getJSONObject(0).getBoolean("ok"))
         assertEquals(AxAction.Press, d.acted.single().second)
+        assertEquals(listOf(true), d.axOnly.toList()) // the brain's fast path: AX only, never a tap
         assertTrue(r.getJSONObject(1).getString("error").startsWith("off_target_app"))
+    }
+
+    @Test
+    fun focusReportsNameTheLastCommandAndAreSentAgainAfterIt() {
+        val (s, t, d) = setup(SessionConfig(mode = Mode.DRIVE, driveConsent = true))
+        d.focused = AxFocus("AXSearchField", "Search")
+        s.onText(commands("click 100 200", mode = Mode.DRIVE))
+        // The report right after the tap names it...
+        var st = t.next(Ev.CLIENT_STATE).getJSONObject("data")
+        assertEquals("c0", st.getJSONObject("ax_focus").getString("after_cmd"))
+        results(t)
+        // ...and one more goes out a moment later (the brain trusts only a
+        // report that arrived over 1.2 s after the line), even when unchanged.
+        s.tick()
+        Thread.sleep(200)
+        assertTrue(t.texts.none { it.getString("type") == Ev.CLIENT_STATE })
+        Thread.sleep(1400)
+        s.tick()
+        st = t.next(Ev.CLIENT_STATE).getJSONObject("data")
+        assertEquals("AXSearchField", st.getJSONObject("ax_focus").getString("role"))
+        assertEquals("c0", st.getJSONObject("ax_focus").getString("after_cmd"))
+        // Once only: nothing changed since.
+        s.tick()
+        Thread.sleep(200)
+        assertTrue(t.texts.none { it.getString("type") == Ev.CLIENT_STATE })
+    }
+
+    @Test
+    fun everyLineReportsWhatItDid() {
+        val t = FakeTransport()
+        val ran = CopyOnWriteArrayList<String>()
+        val ui = object : SessionUi {
+            override fun ran(line: String, ok: Boolean, via: String?, error: String?) { ran += "$line|$ok|$via|$error" }
+        }
+        val s = ClientSession(SessionConfig(mode = Mode.DRIVE, driveConsent = true), t, FakeDevice(), ui)
+        s.start(1080, 2400)
+        t.next(Ev.SESSION_CREATE)
+        s.onText(brain(Ev.SESSION_CREATED, JSONObject().put("session", "s_1").put("brain", "b")))
+        s.offerFrame(ByteArray(1), 540, 1200, 1080, 2400, 0.0, "x")
+        s.onText(commands("press home", "press f13", mode = Mode.DRIVE))
+        results(t)
+        assertEquals("press home|true|gesture|null", ran[0])
+        assertTrue(ran[1], ran[1].startsWith("press f13|false|null|bad_command"))
     }
 
     @Test

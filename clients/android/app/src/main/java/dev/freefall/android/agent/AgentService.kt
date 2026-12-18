@@ -55,6 +55,21 @@ class AgentService : AccessibilityService(), Device {
         @Volatile var instance: AgentService? = null
             private set
 
+        /** The macOS role the safety gate knows as a search field (Return searches, never sends). */
+        const val SEARCH_ROLE = "AXSearchField"
+        const val AX_FOCUS_FAILED = "ax_focus_failed"
+        /** Browser address bars (Chrome and its forks, Samsung Internet, Firefox, Edge). */
+        private val ADDRESS_BAR_IDS = setOf(
+            "url_bar", "location_bar_edit_text", "mozac_browser_toolbar_edit_url_view", "url_edit_text",
+            "search_box_text", "search_src_text", "omnibox_text", "addressbar_edit_text",
+        )
+        private val SEARCH_WORDS = setOf("search", "searchbox", "searchbar", "searchfield", "query", "omnibox", "find")
+        /** Words in a resource id that make it a composer or a form, not a search box. */
+        private val NOT_SEARCH = setOf(
+            "message", "msg", "chat", "compose", "composer", "reply", "comment", "post", "send", "caption",
+            "email", "mail", "password", "name", "address", "phone", "note", "notes", "body", "subject", "status",
+        )
+
         fun enabled(ctx: Context): Boolean {
             val list = SysSettings.Secure.getString(ctx.contentResolver, SysSettings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
             val me = "${ctx.packageName}/${AgentService::class.java.name}"
@@ -217,7 +232,8 @@ class AgentService : AccessibilityService(), Device {
         val cls = n.className?.toString().orEmpty()
         val clickable = n.isClickable || n.isLongClickable
         return when {
-            n.isEditable || cls.endsWith("EditText") || cls.endsWith("AutoCompleteTextView") -> "field"
+            n.isEditable || cls.endsWith("EditText") || cls.endsWith("AutoCompleteTextView") ->
+                if (searchField(n, cls)) SEARCH_ROLE else "field"
             cls.endsWith("CheckBox") || cls.endsWith("Switch") || cls.endsWith("SwitchCompat") ||
                 cls.endsWith("ToggleButton") || cls.endsWith("SwitchMaterial") ||
                 (n.isCheckable && !cls.endsWith("RadioButton")) -> "checkbox"
@@ -233,6 +249,23 @@ class AgentService : AccessibilityService(), Device {
             !n.contentDescription.isNullOrBlank() && n.childCount == 0 -> "text"
             else -> "group"
         }
+    }
+
+    /**
+     * A search box or a browser's address bar, from what the app's developer
+     * set (the view's class and resource id), never from visible text: a field
+     * merely labelled "Search messages" may still be a composer. Its Return
+     * searches or loads a page, so the safety gate does not ask before it.
+     */
+    private fun searchField(n: AccessibilityNodeInfo, cls: String): Boolean {
+        if (n.isPassword || n.isMultiLine) return false
+        if (cls.contains("SearchView") || cls.endsWith("SearchAutoComplete")) return true
+        val raw = n.viewIdResourceName?.substringAfter(":id/") ?: return false
+        if (raw.lowercase() in ADDRESS_BAR_IDS) return true
+        // url_bar, searchBox, search-input: split snake, kebab and camel case.
+        val words = raw.replace(Regex("([a-z0-9])([A-Z])"), "$1_$2").lowercase().split('_', '-', '.')
+        if (words.any { it in NOT_SEARCH }) return false
+        return words.any { it in SEARCH_WORDS }
     }
 
     private fun AccessibilityNodeInfo.roleDescription(): String? =
@@ -270,17 +303,18 @@ class AgentService : AccessibilityService(), Device {
         val text = if (n.isPassword) null else clean(n.text)
         val desc = clean(n.contentDescription)
         val showingHint = n.isShowingHintText
+        val field = role == "field" || role == SEARCH_ROLE
         val title = when {
-            role == "field" -> null
+            field -> null
             text != null -> text
             desc != null -> desc
             control -> innerText(n).ifEmpty { null }
             else -> null
         }
-        val label = if (role == "field") desc else desc?.takeIf { it != title }
+        val label = if (field) desc else desc?.takeIf { it != title }
         val value = when {
             n.isPassword -> null
-            role == "field" -> if (showingHint) null else text
+            field -> if (showingHint) null else text
             role == "checkbox" || role == "radio" -> if (n.isChecked) "1" else "0"
             role == "slider" -> n.rangeInfo?.current?.toString()
             else -> null
@@ -315,16 +349,24 @@ class AgentService : AccessibilityService(), Device {
 
     // ------------------------------------------------------- element actions
 
-    override fun axAct(element: AxElement, action: AxAction, pkg: String?): String {
+    override fun axAct(element: AxElement, action: AxAction, pkg: String?, axOnly: Boolean): String {
         val node = element.handle as? AccessibilityNodeInfo ?: throw LineError("stale_target")
         if (!node.refresh()) throw LineError("stale_target")
         if (pkg != null && node.packageName != pkg) throw LineError("off_target_element")
         when (action) {
             AxAction.Press -> {
+                if (node.isEditable) {
+                    // Pressing a text field puts the cursor in it.
+                    if (node.isFocused || node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
+                        node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "ax"
+                    if (axOnly) throw LineError(AX_FOCUS_FAILED)
+                }
                 var n: AccessibilityNodeInfo? = node
                 var hops = 0
                 while (n != null && !n.isClickable && hops < 4) { n = n.parent; hops++ }
                 if (n != null && n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "ax"
+                // The brain's fast path never taps: it checks the line again instead.
+                if (axOnly) throw LineError(AX_FOCUS_FAILED)
                 // No click action: tap its centre.
                 val r = Rect().also { node.getBoundsInScreen(it) }
                 return perform(Touch.Tap(Pt(r.exactCenterX(), r.exactCenterY()), 1), Mode.DRIVE, pkg)
@@ -332,11 +374,16 @@ class AgentService : AccessibilityService(), Device {
             AxAction.Focus -> {
                 if (node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
                     node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)) return "ax"
+                if (axOnly) throw LineError(AX_FOCUS_FAILED)
                 throw LineError("bad_command: this element cannot take focus")
             }
             is AxAction.Insert -> {
-                if (!node.isEditable) throw LineError("bad_command: element is not a text field")
-                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                if (!node.isEditable) {
+                    if (axOnly) throw LineError(AX_FOCUS_FAILED)
+                    throw LineError("bad_command: element is not a text field")
+                }
+                if (!node.isFocused && !node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) &&
+                    !node.performAction(AccessibilityNodeInfo.ACTION_CLICK) && axOnly) throw LineError(AX_FOCUS_FAILED)
                 insert(node, action.text)
                 return "ax"
             }
@@ -478,22 +525,113 @@ class AgentService : AccessibilityService(), Device {
 
     // ------------------------------------------------------------------ keys
 
+    /**
+     * The text field typing goes to: the one with input focus; else a focused
+     * editable node in the app in front (some apps report input focus late or
+     * on a container); else the only text field on screen, focused first.
+     */
     private fun focusedField(pkg: String?): AccessibilityNodeInfo {
         val f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (f == null || !f.isEditable) throw LineError("bad_command: no text field has focus; tap the field first")
-        if (pkg != null && f.packageName != pkg) throw LineError("off_target_element")
-        return f
+        if (f != null && f.isEditable) {
+            if (pkg != null && f.packageName != pkg) throw LineError("off_target_element")
+            return f
+        }
+        val roots = appWindows().filter { it.isActive || it.isFocused }.mapNotNull { it.root }
+            .ifEmpty { listOfNotNull(rootInActiveWindow) }
+            .filter { pkg == null || it.packageName == pkg }
+        val editable = mutableListOf<AccessibilityNodeInfo>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 50 || editable.size > 8) return
+            if (n.isEditable && n.isVisibleToUser && n.isEnabled) editable += n
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        roots.forEach { walk(it, 0) }
+        editable.firstOrNull { it.isFocused }?.let { return it }
+        // A field inside the focused view (a search bar wrapping its EditText).
+        f?.let { c -> editable.firstOrNull { e -> isInside(e, c) }?.let { return it } }
+        if (editable.size == 1) {
+            val only = editable[0]
+            if (!only.isPassword) {
+                only.performAction(AccessibilityNodeInfo.ACTION_FOCUS) || only.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                return only
+            }
+        }
+        throw LineError(
+            if (editable.isEmpty()) "bad_command: no text field on screen; tap the field you want to type in first"
+            else "bad_command: no text field has focus (${editable.size} on screen); tap the one to type in first",
+        )
+    }
+
+    private fun isInside(inner: AccessibilityNodeInfo, outer: AccessibilityNodeInfo): Boolean {
+        val a = Rect().also { inner.getBoundsInScreen(it) }
+        val b = Rect().also { outer.getBoundsInScreen(it) }
+        return b.contains(a)
     }
 
     private fun currentText(f: AccessibilityNodeInfo): String =
         if (f.isShowingHintText || f.isPassword) "" else f.text?.toString().orEmpty()
 
-    private fun setText(f: AccessibilityNodeInfo, text: String, cursor: Int) {
+    /**
+     * Put `text` in the field. SET_TEXT first; when the field refuses it or
+     * shows something else afterwards (some apps ignore it), paste the part
+     * that was typed (`typed`) through the clipboard instead.
+     */
+    private fun setText(f: AccessibilityNodeInfo, text: String, cursor: Int, typed: String? = null) {
+        val before = currentText(f)
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
-        if (!f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            throw LineError("bad_command: this text field does not take text from Freefall")
+        val ok = f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (ok) select(f, cursor, cursor)
+        if (f.isPassword) {
+            if (ok) return
+            throw LineError("bad_command: this password field does not take text from Freefall")
         }
-        select(f, cursor, cursor)
+        if (ok && (typed == null || landed(f, text))) return
+        // Paste only into a field that did not change at all: one that took
+        // the text and shows it formatted ("1234" as "12 34") must not get it twice.
+        if (!typed.isNullOrEmpty() && unchanged(f, before) && paste(f, typed)) return
+        if (ok) return // it took the action; the app shows the text its own way
+        throw LineError("bad_command: this text field does not take text from Freefall (it refused typing and pasting)")
+    }
+
+    private fun unchanged(f: AccessibilityNodeInfo, before: String): Boolean {
+        f.refresh()
+        return currentText(f) == before
+    }
+
+    /** The field shows `text` (checked a few times: some apps update it a moment later). */
+    private fun landed(f: AccessibilityNodeInfo, text: String): Boolean {
+        repeat(4) { i ->
+            if (i > 0) Thread.sleep(60)
+            f.refresh()
+            if (currentText(f) == text) return true
+        }
+        return false
+    }
+
+    /** Paste through the clipboard at the cursor. True when the field took it. */
+    private fun paste(f: AccessibilityNodeInfo, s: String): Boolean {
+        val before = currentText(f)
+        val cm = getSystemService(ClipboardManager::class.java) ?: return false
+        val clip = ClipData.newPlainText("Freefall", s)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            // Kept out of the clipboard preview Android shows (ClipDescription.EXTRA_IS_SENSITIVE).
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+        }
+        val latch = CountDownLatch(1)
+        android.os.Handler(mainLooper).post {
+            try { cm.setPrimaryClip(clip) } finally { latch.countDown() }
+        }
+        latch.await(1, TimeUnit.SECONDS)
+        if (!f.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return false
+        repeat(5) { i ->
+            if (i > 0) Thread.sleep(60)
+            f.refresh()
+            val now = currentText(f)
+            if (now != before && now.contains(s)) return true
+        }
+        return false
     }
 
     private fun select(f: AccessibilityNodeInfo, start: Int, end: Int) {
@@ -528,7 +666,7 @@ class AgentService : AccessibilityService(), Device {
         if (a < 0 || b < 0 || a > cur.length || b > cur.length) { a = cur.length; b = cur.length }
         if (a > b) { val t = a; a = b; b = t }
         val out = cur.substring(0, a) + s + cur.substring(b)
-        setText(f, out, a + s.length)
+        setText(f, out, a + s.length, typed = s)
     }
 
     private fun enter(f: AccessibilityNodeInfo) {

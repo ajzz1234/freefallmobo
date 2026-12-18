@@ -49,13 +49,24 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     var phase by mutableStateOf(Phase.IDLE); internal set
     var label by mutableStateOf(""); internal set
     var error by mutableStateOf<String?>(null); internal set
-    var talking by mutableStateOf(false); internal set
+    private var talkingState by mutableStateOf(false)
+    /** Push to talk is listening (the pill's mic lights up). */
+    var talking: Boolean
+        get() = talkingState
+        internal set(v) {
+            talkingState = v
+            refreshPill()
+        }
+    /** Stop was pressed: the pill offers Resume until the user asks again. */
+    @Volatile private var stoppedShown = false
     var live by mutableStateOf(false); internal set
     var agentOn by mutableStateOf(false); internal set
     var captureNote by mutableStateOf<String?>(null); internal set
     /** The mode the running session got (Demo is always a dry run; Drive needs consent). */
     var sessionMode by mutableStateOf<Mode?>(null); internal set
     var partial by mutableStateOf(""); internal set
+    /** "Ask before acting" (session.create `confirmations`); off is full control. */
+    var askFirst by mutableStateOf(app.settings.confirmations); internal set
     val chat = mutableStateListOf<ChatLine>()
     val tasks = mutableStateMapOf<String, JSONObject>()
     val log = mutableStateListOf<String>()
@@ -87,8 +98,33 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     private var ignoreUp = false
     private var lastHash = 0
     private var lastSent = 0L
+    private var lastTick = 0L
+    /** "Always allow": open a new session without confirmations once the task ends. */
+    @Volatile private var restartWhenIdle = false
+    /** This request, the user was told that a dry run touches nothing. */
+    @Volatile private var dryRunTold = false
 
     val active: Boolean get() = running
+
+    /** The pill's dot and Stop / Resume button follow the session. */
+    private fun refreshPill() = main.post {
+        val o = overlay ?: return@post
+        o.talking(talkingState)
+        o.state(when {
+            stoppedShown -> BubbleView.State.STOPPED
+            talkingState -> BubbleView.State.LISTENING
+            label in IDLE_LABELS || label.isEmpty() || phase != Phase.READY -> BubbleView.State.IDLE
+            else -> BubbleView.State.WORKING
+        })
+    }
+
+    /** The user asked again (typed, spoke, Resume): the pill leaves its stopped state. */
+    private fun unstop() {
+        if (stoppedShown) {
+            stoppedShown = false
+            refreshPill()
+        }
+    }
 
     private fun note(line: String) = main.post {
         log += line
@@ -111,6 +147,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         overlay = o
         service.overlay = o
         if (running) o.show(app.settings.bubble)
+        refreshPill()
     }
 
     fun detachAgent() = main.post {
@@ -128,7 +165,8 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         private fun a() = agent ?: AgentService.instance
             ?: throw LineError("bad_command: Freefall's accessibility service is off, so it cannot act")
         override fun tree(pkg: String?, m: Mapping): List<AxNode> = a().tree(pkg, m)
-        override fun axAct(element: AxElement, action: AxAction, pkg: String?) = a().axAct(element, action, pkg)
+        override fun axAct(element: AxElement, action: AxAction, pkg: String?, axOnly: Boolean) =
+            a().axAct(element, action, pkg, axOnly)
         override fun perform(touch: Touch, mode: Mode, pkg: String?) = a().perform(touch, mode, pkg)
         override fun releaseAll(): List<String> = (agent ?: AgentService.instance)?.releaseAll() ?: emptyList()
         override fun open(target: String, pkg: String?) = a().open(target, pkg)
@@ -200,6 +238,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             ownerToken = run.token,
             draw = s.draw,
             speak = s.speak,
+            clientName = "freefall-android/${dev.freefall.android.BuildConfig.VERSION_NAME}",
         )
         sessionMode = mode
         val (sw, sh) = a.screenSize()
@@ -287,9 +326,14 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
 
     private fun pumpFrame() {
         val s = session ?: return
-        val c = capture ?: return
         if (s.created == null) return
         val now = System.currentTimeMillis()
+        // The focus report for the safety gate (what Return or a typed space would press).
+        if (now - lastTick >= 500) {
+            lastTick = now
+            s.tick()
+        }
+        val c = capture ?: return
         // Accessibility screenshots are rate-limited by Android.
         if (!c.usesProjection && now - lastSent < 600) return
         val f = c.grab(app.settings.frameWidth, s.cfg.privatePackage)
@@ -313,6 +357,8 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             return
         }
         voice.stopSpeaking()
+        dryRunTold = false
+        unstop()
         addChat("You", t)
         remember(t)
         s.sendText(t, spoken = spoken)
@@ -373,6 +419,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             return
         }
         voice.stopSpeaking()
+        unstop()
         talking = true
         talkStartedAt = System.currentTimeMillis()
         main.post { overlay?.status("Listening…") }
@@ -389,7 +436,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
                     !text.isNullOrBlank() -> send(text, spoken = true)
                     why == null -> main.post { overlay?.status("Did not hear anything") }
                     else -> {
-                        main.post { overlay?.status("Speech failed") }
+                        main.post { overlay?.status("Speech failed"); overlay?.reply(why) }
                         if (!why.startsWith("Freefall may not use") && !why.contains("stopped (")) phoneSpeechBroken = true
                         val next = if (phoneSpeechBroken && brainStt && !brainSpeechBroken)
                             " Next time the brain's speech-to-text is used." else ""
@@ -425,7 +472,10 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     private fun tell(message: String) {
         error = message
         addChat("Error", message)
-        main.post { overlay?.status(message.take(80)) }
+        main.post {
+            overlay?.status("Needs you")
+            overlay?.reply(message)
+        }
     }
 
     /**
@@ -471,6 +521,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             error = "Allow the microphone for Live."
             return
         }
+        unstop()
         s.startLive(app.settings.liveProvider, app.settings.speak)
         voice.startMic(live = true) { s.sendAudio(it) }
         live = true
@@ -497,7 +548,47 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
 
     override fun stopPressed() {
         voice.stopSpeaking(); voice.stopPlaying()
-        session?.escape(immediate = true) ?: overlay?.clearDrawings(byUser = true)
+        // A mic left open would turn the next tap into "send what you heard".
+        if (talking) {
+            if (talkOnPhone) voice.cancelListening() else voice.stopMic()
+            talking = false
+            partial = ""
+        }
+        val s = session
+        if (s == null) {
+            overlay?.clearDrawings(byUser = true)
+            return
+        }
+        stoppedShown = true
+        s.escape(immediate = true)
+        note("stopped by you (Stop)")
+        main.post { overlay?.status("Stopped · ▶ resumes") }
+        refreshPill()
+    }
+
+    /**
+     * Resume after Stop: the task that was stopped runs again from where the
+     * screen is now. With none, Freefall just listens again.
+     */
+    override fun resumePressed() {
+        val s = session
+        if (s == null) {
+            tell(if (running) "Not connected to the brain yet: wait for Ready." else "Tap Start in the app first.")
+            return
+        }
+        stoppedShown = false
+        s.resumeInput()
+        val last = tasks.values.filter { it.optString("state") == "stopped" }.maxByOrNull { it.optInt("task_id") }
+        val id = last?.opt("task_id")
+        if (id != null) {
+            note("resume: task $id")
+            s.taskAction(dev.freefall.android.core.Ev.TASK_ACTIVATE, id)
+            main.post { overlay?.status("Resuming · ${last.optString("title").take(40)}") }
+            addChat("Freefall", "Resuming “${last.optString("title")}”.")
+        } else {
+            main.post { overlay?.status("Ready · tap the mic") }
+        }
+        refreshPill()
     }
 
     override fun openApp() {
@@ -507,6 +598,72 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     override fun answerInsert(text: String) { session?.insertAnswer(text) }
     override fun drawingsCleared(ids: List<String>) { session?.drawEvent("cleared", ids, "user") }
     override fun userTouch() { session?.userTouched(null) }
+
+    override fun alwaysAllow() {
+        app.settings.confirmations = false
+        main.post { askFirst = false }
+        note("confirmations turned off from the card (Always allow)")
+        addChat("Freefall", "Full control is on: I won't ask before acting any more. " +
+            "Turn “Ask before acting” back on under the mode buttons on Home whenever you like.")
+        // Read at session.create only: a new session once this task is done.
+        restartWhenIdle = true
+    }
+
+    /** "Ask before acting": on asks before sending, buying, deleting or typing where it cannot tell; off is full control. */
+    fun setConfirmations(on: Boolean) {
+        askFirst = on
+        if (app.settings.confirmations == on) return
+        app.settings.confirmations = on
+        note("confirmations ${if (on) "on" else "off"}")
+        if (label in IDLE_LABELS || label.isEmpty()) restartSession() else restartWhenIdle = true
+    }
+
+    /**
+     * Diagnostics: the system actions Freefall uses, straight through the
+     * accessibility service (no brain, no model): Home, Recents, Back. Each
+     * line says whether Android accepted it.
+     */
+    fun testControls(done: (String) -> Unit) {
+        val a = agent ?: AgentService.instance
+        if (a == null) {
+            done("accessibility service: OFF (turn on Freefall in Settings › Accessibility)")
+            return
+        }
+        worker.execute {
+            val out = StringBuilder("accessibility service: on\n")
+            for ((name, action) in listOf(
+                "home" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME,
+                "recents" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS,
+                "back" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK,
+            )) {
+                val ok = try { a.performGlobalAction(action) } catch (e: Throwable) { false }
+                out.append("press $name: ${if (ok) "OK" else "REFUSED by Android"}\n")
+                Thread.sleep(1200)
+            }
+            out.append("front app now: ${a.frontPackage()}")
+            note("test controls: ${out.toString().replace("\n", "; ")}")
+            openApp()
+            main.post { done(out.toString()) }
+        }
+    }
+
+    /** Diagnostics: type into the focused field of this app the way the agent does. */
+    fun testTyping(done: (String) -> Unit) {
+        val a = agent ?: AgentService.instance
+        if (a == null) {
+            done("accessibility service: OFF")
+            return
+        }
+        worker.execute {
+            val r = try {
+                "typing: OK via " + a.perform(Touch.TypeText("Freefall can type"), Mode.DRIVE, null)
+            } catch (e: Throwable) {
+                "typing: FAILED: ${e.message}"
+            }
+            note("test typing: $r")
+            main.post { done(r) }
+        }
+    }
 
     // ----------------------------------------------------------- SessionUi
 
@@ -527,7 +684,10 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         if (sessionMode != app.settings.mode) {
             val why = when {
                 Providers.named(app.settings.provider).scripted -> "The Demo model only plans (dry run): pick a real model to act."
-                else -> "Drive needs your consent: running in ${sessionMode?.wire}."
+                app.settings.mode == Mode.BACKGROUND -> "One app mode needs an app: tap Pick app on Home. " +
+                    "Until then this is a dry run and touches nothing."
+                else -> "Phone mode needs your consent (tap Phone on Home and allow it). " +
+                    "Running as ${sessionMode?.let { if (it == Mode.DRY_RUN) "a dry run, which touches nothing" else it.wire }}."
             }
             addChat("Freefall", why)
         }
@@ -536,12 +696,20 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
 
     override fun label(label: String, detail: String?) {
         this.label = label
-        main.post { overlay?.status(if (detail.isNullOrBlank()) label else "$label · $detail") }
+        refreshPill()
+        if (restartWhenIdle && label in IDLE_LABELS) {
+            restartWhenIdle = false
+            main.post { restartSession() }
+        }
+        main.post {
+            overlay?.status(if (stoppedShown) "Stopped · ▶ resumes" else if (detail.isNullOrBlank()) label else "$label · $detail")
+        }
     }
 
     override fun say(text: String) {
         addChat("Freefall", text)
-        main.post { overlay?.status(text.take(80)) }
+        // The reply in small text on the pill: readable with the sound off.
+        main.post { overlay?.reply(text) }
         if (app.settings.speak && !live) voice.speak(text)
     }
 
@@ -551,11 +719,30 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     }
 
     override fun confirm(id: String, summary: String, countdownS: Double, reply: (Boolean) -> Unit) {
+        note("asks: $summary")
         val o = overlay
         if (o == null) {
+            note("no overlay to ask on: denied")
             reply(false); return
         }
-        o.confirm(summary, countdownS, reply)
+        o.confirm(summary, countdownS) { ok ->
+            note(if (ok) "you allowed: $summary" else "denied (or no answer): $summary")
+            reply(ok)
+        }
+    }
+
+    override fun ran(line: String, ok: Boolean, via: String?, error: String?) {
+        note(if (ok) "ok ($via): $line" else "FAILED: $line: $error")
+        if (ok && via == "dry-run" && !dryRunTold) {
+            dryRunTold = true
+            addChat("Freefall", "Dry run: I planned “${line.take(60)}” but touched nothing. " +
+                "Pick Phone (or One app) on Home to let me act.")
+        }
+        if (!ok && error != null && QUIET_ERRORS.none { error.startsWith(it) } && !error.contains("interrupted by the user")) {
+            val text = "Could not do “${line.take(60)}”: ${error.removePrefix("bad_command: ")}"
+            addChat("Error", text)
+            main.post { overlay?.reply(text) }
+        }
     }
 
     override fun target(cmdId: String, at: Pt?) { overlay?.target(at) }
@@ -586,8 +773,14 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             brainSpeechBroken = true
             val then = if (voice.recognizerAvailable && !phoneSpeechBroken)
                 " The phone's recognizer is used now: tap the mic and say it again." else ""
-            addChat("Error", "The brain could not turn your speech into text. ${Problems.explain(message)}$then")
-        } else addChat("Error", Problems.explain(message.ifEmpty { code }))
+            val text = "The brain could not turn your speech into text. ${Problems.explain(message)}$then"
+            addChat("Error", text)
+            main.post { overlay?.reply(text) }
+        } else {
+            val text = Problems.explain(message.ifEmpty { code })
+            addChat("Error", text)
+            main.post { overlay?.reply(text) }
+        }
         if (code == "not_ours") fail(message)
     }
 
@@ -597,7 +790,10 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     }
 
     override fun liveTranscript(role: String, text: String, final: Boolean) {
-        if (final && text.isNotBlank()) addChat(if (role == "user") "You" else "Freefall", text)
+        if (final && text.isNotBlank()) {
+            addChat(if (role == "user") "You" else "Freefall", text)
+            if (role == "user") unstop() else main.post { overlay?.reply(text) }
+        }
     }
 
     override fun liveActivity(who: String, active: Boolean, interrupted: Boolean) {
@@ -611,6 +807,8 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
 
     override fun stopped(why: String) {
         label = why
+        stoppedShown = true
+        refreshPill()
         main.post {
             overlay?.status(why)
             overlay?.clearDrawings(byUser = true)
@@ -625,4 +823,13 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     }
 
     override fun log(line: String) { note(line) }
+
+    companion object {
+        /** Labels the brain shows when no task runs. */
+        val IDLE_LABELS = setOf("Listening", "Paused", "Ready")
+        /** Refusals the brain recovers from by itself (it re-reads the screen or checks again). */
+        private val QUIET_ERRORS = listOf(
+            "ax_focus_failed", "stale_target", "no_frame_mapping", "denied:", "bad_command: stopped by the user",
+        )
+    }
 }

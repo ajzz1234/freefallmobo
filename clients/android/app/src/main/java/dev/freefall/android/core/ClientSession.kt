@@ -32,8 +32,12 @@ data class AxFocus(val role: String, val title: String, val context: String? = n
 interface Device {
     /** Elements of `pkg` (Private mode) or of the app in front (null), rects in frame pixels of `m`. */
     fun tree(pkg: String?, m: Mapping): List<AxNode>
-    /** Act on an element without a gesture. Returns `observed.via`; throws [LineError] with the error code. */
-    fun axAct(element: AxElement, action: AxAction, pkg: String?): String
+    /**
+     * Act on an element without a gesture. Returns `observed.via`; throws [LineError] with the error code.
+     * `axOnly` (the brain's fast path): never fall back to a tap at the element's centre; when the
+     * element refuses AX focus or press, throw `ax_focus_failed` so the brain checks the line again.
+     */
+    fun axAct(element: AxElement, action: AxAction, pkg: String?, axOnly: Boolean = false): String
     /** Perform one touch or key. Returns `observed.via`; throws [LineError]. */
     fun perform(touch: Touch, mode: Mode, pkg: String?): String
     /** Lift a held finger, if any. Returns what was released. */
@@ -72,6 +76,8 @@ interface SessionUi {
     fun stopped(why: String) {}
     fun closed(reason: String?) {}
     fun log(line: String) {}
+    /** A command line finished: what it did (`via`) or why it failed (`error`). */
+    fun ran(line: String, ok: Boolean, via: String?, error: String?) {}
 }
 
 data class SessionConfig(
@@ -136,6 +142,11 @@ class ClientSession(
     private var lastEscapeNs = 0L
     private val closed = AtomicBoolean(false)
     private var running: String? = null
+    /** The last command that finished: focus reports name it (`ax_focus.after_cmd`). */
+    private var lastRan: String? = null
+    /** When the last command finished, and whether a fresh focus report went out since. */
+    private var lastDoneNs = 0L
+    private var refreshedAfterCmd = true
 
     val stopped: Boolean get() = stopFlag.get()
 
@@ -283,7 +294,11 @@ class ClientSession(
             Ev.AX_QUERY -> answerQuery(d)
             Ev.INK_DRAW -> ui.ink(d, frames.peekLast()?.second)
             Ev.LIVE_STATE -> ui.liveState(d)
-            Ev.LIVE_TRANSCRIPT -> ui.liveTranscript(d.optString("role"), d.optString("text"), d.optBoolean("final", false))
+            Ev.LIVE_TRANSCRIPT -> {
+                // Live keeps listening after a stop: the user speaking again is asking again.
+                if (d.optString("role") == "user" && d.optBoolean("final", false) && d.optString("text").isNotBlank()) resume()
+                ui.liveTranscript(d.optString("role"), d.optString("text"), d.optBoolean("final", false))
+            }
             Ev.LIVE_ACTIVITY -> ui.liveActivity(d.optString("who"), d.optBoolean("active"), d.optBoolean("interrupted"))
             Ev.CLOCK_REPORT -> {}
             Ev.SESSION_CREATED -> {}
@@ -444,16 +459,24 @@ class ClientSession(
 
     private fun execute(c: JSONObject): JSONObject {
         running = c.optString("cmd_id")
-        return try {
+        val r = try {
             result(c, ok = true, observed = run(c))
         } catch (e: LineError) {
             result(c, ok = false, error = e.message ?: "bad_command")
         } catch (e: Throwable) {
             result(c, ok = false, error = "bad_command: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
+            lastRan = running
             running = null
+            lastDoneNs = System.nanoTime()
+            refreshedAfterCmd = false
             sendState()
         }
+        try {
+            ui.ran(c.optString("line"), r.optBoolean("ok"), r.optJSONObject("observed")?.optString("via"), r.optStringOrNull("error"))
+        } catch (_: Throwable) {
+        }
+        return r
     }
 
     private fun checkMode(cmdMode: String?) {
@@ -640,7 +663,7 @@ class ClientSession(
             }
             return JSONObject().put("via", "dry-run").put("planned", JSONArray().put("ax $verb #$n")).put("element", readBack)
         }
-        val via = device.axAct(current, action, pkg)
+        val via = device.axAct(current, action, pkg, c.optBoolean("ax_only", false))
         return JSONObject().put("via", via).put("element", readBack)
     }
 
@@ -670,6 +693,7 @@ class ClientSession(
         if (at != null) pointer = at
         val interrupts = cfg.mode != Mode.BACKGROUND && cfg.mode != Mode.GUIDE
         if (interrupts && (queue.isNotEmpty() || running != null || held != null)) {
+            ui.log("your touch on another app took over: the task stopped")
             device.cancel()
             interrupt("user-input")
         }
@@ -729,7 +753,14 @@ class ClientSession(
 
     fun stopLive() = post { send(Ev.LIVE_STOP, JSONObject()) }
 
-    fun taskAction(type: String, id: Any) = post { send(type, JSONObject().put("task_id", id)) }
+    fun taskAction(type: String, id: Any) = post {
+        // Running a task again (Start, Resume) is the user asking again: lines run.
+        if (type == Ev.TASK_ACTIVATE) resume()
+        send(type, JSONObject().put("task_id", id))
+    }
+
+    /** Resume after a stop without a new request (the pill's Resume). */
+    fun resumeInput() = post { resume() }
 
     fun setMemory(text: String) = post { send(Ev.MEMORY_SET, JSONObject().put("text", text.take(2000))) }
 
@@ -746,8 +777,21 @@ class ClientSession(
         send(Ev.DRAW_EVENT, d)
     }
 
+    /**
+     * Called every half second: reports focus changes, and once more a moment
+     * after each command. The brain trusts a focus report only when it names
+     * the last command that ran (`after_cmd`) and arrived a little after it
+     * (FOCUS_REPORT_LAG_S): one sent right after a tap may predate the new focus.
+     */
+    fun tick() = post {
+        if (created == null || running != null || queue.isNotEmpty()) return@post
+        val due = !refreshedAfterCmd && System.nanoTime() - lastDoneNs >= REFRESH_AFTER_CMD_NS
+        if (due) refreshedAfterCmd = true
+        sendState(force = due)
+    }
+
     /** client.state on change: held input, pointer, the app in front under the privacy rule. */
-    private fun sendState() {
+    private fun sendState(force: Boolean = false) {
         if (created == null) return
         val front = when {
             cfg.privatePackage != null -> if (frontPackage == cfg.privatePackage) cfg.privateName else null
@@ -763,13 +807,15 @@ class ClientSession(
             device.focus(cfg.privatePackage)?.let { f ->
                 val o = JSONObject().put("role", f.role).put("title", f.title)
                 f.context?.let { o.put("context", it) }
-                running?.let { o.put("after_cmd", it) }
+                // The last command that had run when focus was read: the brain
+                // drops a report a later focus-moving command made stale.
+                lastRan?.let { o.put("after_cmd", it) }
                 d.put("ax_focus", o)
             }
         } catch (_: Throwable) {
         }
         val text = d.toString()
-        if (text == lastState) return
+        if (text == lastState && !force) return
         lastState = text
         send(Ev.CLIENT_STATE, d)
     }
@@ -790,6 +836,8 @@ class ClientSession(
     companion object {
         const val KEEP_FRAMES = 16
         const val KEEP_TABLES = 8
+        /** A little over the brain's FOCUS_REPORT_LAG_S (1.2 s). */
+        const val REFRESH_AFTER_CMD_NS = 1_500_000_000L
         const val NOT_OURS = "The brain did not prove it is the brain this app started, so nothing was sent. " +
             "Close Freefall and open it again."
     }

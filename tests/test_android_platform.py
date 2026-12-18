@@ -118,6 +118,13 @@ def test_android_system_navigation_is_a_global_shortcut():
         ("home screen", ("home",)),
         ("show notifications", ("notifications",)),
         ("recent apps", ("recents",)),
+        ("show my recent apps", ("recents",)),
+        ("show recent screen", ("recents",)),
+        ("open the recent apps screen", ("recents",)),
+        ("go to the home screen", ("home",)),
+        ("go back to the home screen", ("home",)),
+        ("take me home", ("home",)),
+        ("please go home", ("home",)),
         ("press ctrl+a", ("control", "a")),
     ],
 )

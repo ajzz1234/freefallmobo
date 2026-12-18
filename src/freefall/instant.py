@@ -155,8 +155,10 @@ ANDROID_CHORDS = frozenset({("control", "a"), ("control", "c"), ("control", "x")
 
 # Android system navigation in plain words (platform "android" only).
 _ANDROID_NAV = re.compile(
-    r"^(?:(?P<home>(?:go\s+)?(?:to\s+(?:the\s+)?)?home(?:\s+screen)?)"
-    r"|(?P<recents>(?:show\s+|open\s+)?(?:the\s+)?(?:recent\s+apps|recents|app\s+switcher))"
+    r"^(?:(?:please\s+)?(?:can\s+you\s+)?)"
+    r"(?:(?P<home>(?:go\s+|take\s+me\s+|show\s+|open\s+)?(?:back\s+)?(?:to\s+)?(?:the\s+|my\s+)?home(?:\s+screen|\s+page)?)"
+    r"|(?P<recents>(?:show\s+|open\s+|go\s+to\s+)?(?:the\s+|my\s+)?"
+    r"(?:recent\s+(?:apps?|screens?|tasks?)(?:\s+screen)?|recents(?:\s+screen)?|app\s+switcher|overview(?:\s+screen)?))"
     r"|(?P<notifications>(?:show\s+|open\s+|pull\s+down\s+)?(?:the\s+|my\s+)?notifications))$"
 )
 

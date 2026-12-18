@@ -1,6 +1,10 @@
 package dev.freefall.android.ui
 
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.runtime.snapshotFlow
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -297,11 +301,12 @@ private fun modeIcon(m: Mode) = when (m) {
     Mode.DRIVE -> Icons.Rounded.Smartphone
 }
 
-private fun modeNote(m: Mode) = when (m) {
+private fun modeNote(m: Mode, askFirst: Boolean) = when (m) {
     Mode.DRY_RUN -> "Plans and shows where it would tap. Touches nothing: pick Phone (or One app) to let it act."
     Mode.GUIDE -> "Shows you how, with arrows and notes. Never acts."
     Mode.BACKGROUND -> "Acts only in the app you pick, only while it is on screen."
-    Mode.DRIVE -> "Uses the whole phone like you would. Asks before sending, buying or deleting."
+    Mode.DRIVE -> if (askFirst) "Uses the whole phone like you would. Asks before sending, buying, deleting or typing where it cannot tell."
+        else "Full control: uses the whole phone like you would, without asking."
 }
 
 @Composable
@@ -379,7 +384,16 @@ fun Home(a: UiHost, resumes: Int, modifier: Modifier) {
             ConnectedChoice(Mode.entries, mode, ::modeName, ::modeIcon) { m ->
                 if (m == Mode.DRIVE && !s.driveConsent) askDrive = true else setMode(m)
             }
-            AnimatedContent(mode, label = "note") { m -> Caption(modeNote(m), Modifier.padding(start = 6.dp, top = 4.dp)) }
+            AnimatedContent(mode to c.askFirst, label = "note") { (m, ask) -> Caption(modeNote(m, ask), Modifier.padding(start = 6.dp, top = 4.dp)) }
+            AnimatedVisibility(mode == Mode.DRIVE || mode == Mode.BACKGROUND, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                Box(Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(20.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.55f)).padding(horizontal = 10.dp)) {
+                    ToggleRow("Ask before acting",
+                        if (c.askFirst) "On: asks before sending, buying, deleting, or pressing Enter where it cannot tell what it sends."
+                        else "Off: full control. It does everything without asking. Dangerous commands are still refused, and Stop or volume down twice stops it.",
+                        c.askFirst) { c.setConfirmations(it) }
+                }
+            }
             Row(Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(20.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.55f)).padding(horizontal = 14.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -420,7 +434,7 @@ fun Home(a: UiHost, resumes: Int, modifier: Modifier) {
         title = { Text("Let Freefall use the whole phone?") },
         text = {
             Text("It taps, types and opens apps for you, anywhere on the phone. It asks before sending, buying or deleting " +
-                "(if confirmations are on). Volume down twice or Stop stops it at once.")
+                "(unless you turn off Ask before acting). Volume down twice or Stop stops it at once.")
         },
         confirmButton = { PillButton("Allow", accent = true, small = true) { s.driveConsent = true; askDrive = false; setMode(Mode.DRIVE) } },
         dismissButton = { TextButton(onClick = { askDrive = false }) { Text("Cancel") } },
@@ -531,12 +545,12 @@ fun SettingsScreen(a: UiHost, modifier: Modifier) {
             ToggleRow("Speak replies", "Reads Freefall's answers aloud.", speak) { speak = it; s.speak = it }
         }
         GlassSection("Safety and behaviour") {
-            var confirm by remember { mutableStateOf(s.confirmations) }
             var notes by remember { mutableStateOf(s.appNotes) }
             var draw by remember { mutableStateOf(s.draw) }
             var bubble by remember { mutableStateOf(s.bubble) }
             var vol by remember { mutableStateOf(s.volumeStop) }
-            ToggleRow("Ask before sending, buying or deleting", null, confirm) { confirm = it; s.confirmations = it }
+            ToggleRow("Ask before acting", "Before sending, buying, deleting, or pressing Enter where it cannot tell what it sends. Off: full control.",
+                c.askFirst) { c.setConfirmations(it) }
             ToggleRow("App notes", "Short notes the model keeps about apps it learned to use.", notes) { notes = it; s.appNotes = it }
             ToggleRow("Drawings", "Arrows, boxes and notes on screen.", draw) { draw = it; s.draw = it }
             ToggleRow("Floating bubble", "Status, talk and Stop over other apps.", bubble) { bubble = it; s.bubble = it }
@@ -616,6 +630,10 @@ fun Diagnostics(a: UiHost, resumes: Int, modifier: Modifier) {
     var status by remember { mutableStateOf(app.brain.status().toString()) }
     var imports by remember { mutableStateOf("") }
     var brainLog by remember { mutableStateOf("") }
+    var tests by remember { mutableStateOf("") }
+    var testText by remember { mutableStateOf("") }
+    val testFocus = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
     @Suppress("UNUSED_EXPRESSION") resumes
     fun refresh() {
         thread {
@@ -628,13 +646,15 @@ fun Diagnostics(a: UiHost, resumes: Int, modifier: Modifier) {
     val report = buildString {
         appendLine("Freefall for Android ${dev.freefall.android.BuildConfig.VERSION_NAME}, Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}), ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
         appendLine("accessibility: ${if (a.accessibilityOn()) "on" else "off"}, microphone: ${a.micOn()}, notifications: ${a.notifyOn()}")
-        appendLine("phase: ${c.phase} label: ${c.label} mode: ${c.sessionMode?.wire}")
+        appendLine("phase: ${c.phase} label: ${c.label} mode: ${c.sessionMode?.wire} (chosen: ${app.settings.mode.wire}, " +
+            "phone consent: ${app.settings.driveConsent}, app: ${app.settings.privateName.ifEmpty { "none" }}, ask before acting: ${c.askFirst})")
         appendLine("provider: ${app.settings.provider}")
         appendLine("capture: ${c.captureNote ?: "screen capture"}")
         appendLine("error: ${c.error}")
         appendLine("brain: $status")
         appendLine("speech: ${c.speechReport()}")
         if (imports.isNotEmpty()) appendLine(imports)
+        if (tests.isNotEmpty()) appendLine("--- tests\n$tests")
         appendLine("--- app log"); c.log.takeLast(60).forEach { appendLine(it) }
         appendLine("--- brain log"); appendLine(brainLog.lines().takeLast(120).joinToString("\n"))
     }
@@ -652,6 +672,27 @@ fun Diagnostics(a: UiHost, resumes: Int, modifier: Modifier) {
             PillButton("Copy", icon = Icons.Rounded.ContentCopy, small = true, accent = true) {
                 a.copy("Freefall report", report)
             }
+        }
+        Gap()
+        GlassSection("Test what Freefall can do here") {
+            Caption("No model or key needed. Test controls goes Home, opens Recents, presses Back and comes back here. " +
+                "Test typing types into the box below the way the agent does.")
+            Gap(6)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PillButton("Test controls", small = true, outlined = true) {
+                    tests = "testing controls…"
+                    c.testControls { tests = it }
+                }
+                PillButton("Test typing", small = true, outlined = true) {
+                    testText = ""
+                    testFocus.requestFocus()
+                    scope.launch {
+                        kotlinx.coroutines.delay(500)
+                        c.testTyping { r -> tests = r + "\nbox shows: “" + testText + "”" }
+                    }
+                }
+            }
+            SoftField(testText, { testText = it }, "Typing test box", modifier = Modifier.focusRequester(testFocus))
         }
         Gap()
         GlassCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), padding = 14.dp) {

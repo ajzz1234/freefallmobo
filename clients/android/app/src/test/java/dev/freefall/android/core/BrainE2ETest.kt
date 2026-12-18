@@ -127,7 +127,7 @@ class BrainE2ETest {
     class NoDevice : Device {
         val performed = CopyOnWriteArrayList<Touch>()
         override fun tree(pkg: String?, m: Mapping) = emptyList<AxNode>()
-        override fun axAct(element: AxElement, action: AxAction, pkg: String?) = throw LineError("no")
+        override fun axAct(element: AxElement, action: AxAction, pkg: String?, axOnly: Boolean) = throw LineError("no")
         override fun perform(touch: Touch, mode: Mode, pkg: String?): String {
             performed += touch
             return "gesture"
