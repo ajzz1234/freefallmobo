@@ -79,6 +79,13 @@ it pressed, or how many items it read. `open "Name"` checks that the app came
 to the front; when Android ignored the launch it taps the app's icon on the
 home screen or the Apps screen instead.
 
+"Swipe left / right / up / down" is instant (no model): one swipe through
+the middle of the screen, named by the finger's direction ("swipe left" shows
+the next photo or home page); "scroll left / right" names the content's.
+Sideways swipes flick (they lift while moving and do not pause), so pagers
+turn their page; vertical scrolls pause before lifting so lists stop where
+asked.
+
 "Open app library", "open the app drawer" or "show all apps" opens the list
 of all apps at once (`press allapps`: home, then a swipe up).
 

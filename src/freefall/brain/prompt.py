@@ -139,6 +139,7 @@ How to work:
 - To fill a text field: click it, then type "...". press return submits a search or moves to the next field. To replace a field's text: click it, press ctrl+a, then type.
 - In many apps the search bar on the main page is only a button that opens a search page: tap it, end the turn, and type into the field the next screenshot shows.
 - Lists, pages and feeds scroll with scroll X Y 0 DY in the middle of the content. Never scroll at the very top or bottom edge of the screen: those swipes open the notification shade or go home.
+- Swiping sideways (photos, home screen pages, tabs, carousels) is scroll X Y DX 0 through the middle of it, DX about half the screenshot width: "swipe left" (the next photo or page) is DX > 0, "swipe right" (the previous one) is DX < 0. Never DY for a sideways swipe.
 - The on-screen keyboard covers the bottom of the screen while it is open: press back to close it before tapping something under it.
 - Tap the center of targets. Never guess coordinates outside the screenshot.
 {draw_in_app}

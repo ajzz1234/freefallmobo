@@ -70,6 +70,16 @@ _PAGE_SCROLL = re.compile(
 )
 _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
+# Android swipes name the finger's direction ("swipe left" shows the next
+# photo or home page); scroll left/right names the content's. One swipe of
+# most of the screen: a page, a photo, a home screen.
+_SWIPE = re.compile(
+    r"^(?:swipe|flick)\s+(?:to\s+(?:the\s+)?)?(left|right|up|down)(?:\s+(?:once|one\s+time|a\s+page))?$"
+    r"|^scroll\s+(?:to\s+(?:the\s+)?)?(left|right)$",
+    re.I,
+)
+SWIPE_WIDTH = 0.6  # of the frame width: past half, so a pager turns its page
+SWIPE_HEIGHT = 0.5  # of a page, so a vertical swipe stays one smooth stroke
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
 _CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I)
@@ -204,6 +214,7 @@ class Intent:
     count: int = 1
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
+    pages_x: float = 0.0  # scroll: signed screen widths (content to the right > 0), Android swipes
 
 
 def _quoted(s: str) -> str | None:
@@ -296,6 +307,14 @@ def match(
             if not keys:
                 return None  # no such key on this platform: the model does it
             return Intent("press", keys=keys)
+
+    if resolve_platform(platform) == "android" and (sw := _SWIPE.match(low)):
+        finger, content = sw.group(1), sw.group(2)
+        if content:  # scroll right: the content moves left, as the finger does
+            finger = "left" if content == "right" else "right"
+        if finger in ("left", "right"):
+            return Intent("scroll", pages_x=1.0 if finger == "left" else -1.0)
+        return Intent("scroll", pages=SWIPE_HEIGHT if finger == "up" else -SWIPE_HEIGHT)
 
     if verb == "type" and rest:
         q = _quoted(rest)
@@ -431,7 +450,13 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         dy = intent.dy
         if intent.pages:
             dy = int(math.copysign(max(NOTCH_PX, round(abs(intent.pages) * height * PAGE_FRACTION)), intent.pages))
-        return [f"scroll {x} {y} {intent.dx} {dy}"]
+        dx = intent.dx
+        if intent.pages_x:
+            # A sideways swipe through the middle of the screen, not at the pointer:
+            # the last tap may sit near an edge, where a swipe opens the back gesture.
+            x, y = width // 2, height // 2
+            dx = int(math.copysign(max(NOTCH_PX, round(abs(intent.pages_x) * width * SWIPE_WIDTH)), intent.pages_x))
+        return [f"scroll {x} {y} {dx} {dy}"]
     if k == "repeat":
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
     if k == "press":

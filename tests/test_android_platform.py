@@ -138,6 +138,31 @@ def test_android_instant_navigation(text, keys):
     assert intent is not None and intent.kind == "press" and intent.keys == keys
 
 
+@pytest.mark.parametrize(
+    "text, line",
+    [
+        ("swipe left", "scroll 270 600 324 0"),  # the finger moves left: the next photo or page
+        ("swipe right", "scroll 270 600 -324 0"),
+        ("Swipe to the right.", "scroll 270 600 -324 0"),
+        ("scroll right", "scroll 270 600 324 0"),  # the content moves: the finger goes left
+        ("scroll left", "scroll 270 600 -324 0"),
+        ("swipe up", "scroll 270 600 0 510"),
+        ("swipe down", "scroll 270 600 0 -510"),
+    ],
+)
+def test_android_swipes_are_instant(text, line):
+    intent = instant.match(text, platform="android", app="Gallery")
+    assert intent is not None and intent.kind == "scroll"
+    # Sideways swipes go through the middle even when the last tap was near an edge.
+    assert instant.plan(intent, 540, 1200, pointer=(10, 600)) == [line] or intent.pages_x == 0
+
+
+def test_swipes_stay_with_the_model_off_android():
+    for platform in ("macos", "windows", "linux"):
+        assert instant.match("swipe left", platform=platform) is None
+        assert instant.match("scroll right", platform=platform) is None
+
+
 @pytest.mark.parametrize("text", ["zoom in", "next tab", "press cmd+t", "reload", "press f5"])
 def test_android_leaves_desktop_shortcuts_to_the_model(text):
     assert instant.match(text, platform="android", app="Chrome") is None

@@ -67,6 +67,22 @@ class TouchTest {
     }
 
     @Test
+    fun sidewaysSwipesFlickOnceAndStayOffTheEdges() {
+        // "swipe left" (the brain's instant plan): the finger moves left 0.6 of the width in one flick.
+        val left = TouchPlanner.plan(Lines.parse("scroll 270 600 324 0"), m, null).single() as Touch.Swipe
+        assertEquals(-648f, left.path[1].x - left.path[0].x, 0.5f)
+        assertEquals(left.path[0].y, left.path[1].y, 0.01f)
+        assertEquals("lifts while moving, so a pager turns its page", 0L, left.holdMs)
+        assertTrue("fast enough to fling: ${left.ms} ms", left.ms <= 400)
+        // "swipe right": the finger moves right.
+        val right = TouchPlanner.plan(Lines.parse("scroll 270 600 -324 0"), m, null).single() as Touch.Swipe
+        assertEquals(648f, right.path[1].x - right.path[0].x, 0.5f)
+        for (p in left.path + right.path) {
+            assertTrue("x ${p.x} off the edges", p.x >= 1080 * TouchPlanner.EDGE_FRACTION - 0.5f && p.x <= 1080 * (1 - TouchPlanner.EDGE_FRACTION) + 0.5f)
+        }
+    }
+
+    @Test
     fun moveIsAPointerUpdateUnlessAFingerIsDown() {
         assertTrue(TouchPlanner.plan(Lines.parse("move 10 10"), m, null).isEmpty())
         assertEquals(listOf(Touch.MoveHeld(Pt(20f, 20f))), TouchPlanner.plan(Lines.parse("move 10 10"), m, Pt(0f, 0f)))

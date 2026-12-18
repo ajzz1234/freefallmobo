@@ -65,6 +65,10 @@ object TouchPlanner {
     /** Swipe speed that a list follows without much fling, in px per ms. */
     private const val SWIPE_SPEED = 1.6f
     private const val SETTLE_MS = 120L
+    /** Sideways swipes: px per ms, well past a pager's fling threshold. */
+    private const val FLICK_SPEED = 3.0f
+    /** Pause between the swipes of one long sideways scroll, so each turns its own page. */
+    private const val PAGE_TURN_MS = 350L
     /** Keep swipes off the edges where system gestures start. */
     const val EDGE_FRACTION = 0.06f
 
@@ -128,11 +132,17 @@ object TouchPlanner {
         val y0 = start.y.coerceIn(if (stepY < 0) minY - stepY else minY, if (stepY < 0) maxY else maxY - stepY)
         val a = Pt(x0, y0)
         val b = Pt(x0 + stepX, y0 + stepY)
-        val ms = (hypot(stepX, stepY) / SWIPE_SPEED).toLong().coerceIn(150L, 1500L)
+        // Vertical: slow, and a short hold before lifting, so a list stops where
+        // asked instead of flinging on. Sideways: a quick flick that lifts while
+        // moving, because pagers (photos, home screens, tabs, carousels) turn a
+        // page on speed or on more than half a width and snap back otherwise.
+        val ms = if (vertical) (hypot(stepX, stepY) / SWIPE_SPEED).toLong().coerceIn(150L, 1500L)
+        else (hypot(stepX, stepY) / FLICK_SPEED).toLong().coerceIn(120L, 400L)
+        val hold = if (vertical) SETTLE_MS else 0L
         val out = mutableListOf<Touch>()
         repeat(n) { i ->
-            out += Touch.Swipe(listOf(a, b), ms, SETTLE_MS)
-            if (i < n - 1) out += Touch.Pause(60)
+            out += Touch.Swipe(listOf(a, b), ms, hold)
+            if (i < n - 1) out += Touch.Pause(if (vertical) 60 else PAGE_TURN_MS)
         }
         return out
     }
