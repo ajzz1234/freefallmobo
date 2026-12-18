@@ -126,3 +126,48 @@ def test_drag_rejects_ungrounded_destination_coordinates():
             await s.live_stop()
 
     asyncio.run(run())
+
+
+def test_android_live_swipes_need_no_target_and_use_the_phone_prompt():
+    """Live on the Android phone: `swipe left` is the instant swipe through the
+    middle of the frame (the finger moves left: the next photo or page), and
+    the instructions describe a phone, not a Mac."""
+    from freefall.live.agent import LIVE_PROMPT, LIVE_PROMPT_ANDROID
+
+    async def run():
+        s = _session()
+        s.platform = "android"
+        s.ring.push(Frame(_jpeg(540, 1200), 540, 1200, s.clock.now()))
+        await s.live_start()
+        try:
+            a = s.live
+            assert a.prompt() == LIVE_PROMPT_ANDROID and "Mac" not in a.prompt() and "swipe left" in a.prompt()
+            for line, want in (
+                ("swipe left", "scroll 270 600 324 0"),
+                ("swipe right", "scroll 270 600 -324 0"),
+                ("Swipe up.", "scroll 270 600 0 510"),
+                ("swipe down", "scroll 270 600 0 -510"),
+            ):
+                resolved, err = await a._resolve_line(line)
+                assert err is None and resolved == want, (line, resolved, err)
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_desktop_live_keeps_its_prompt_and_has_no_swipe_line():
+    from freefall.live.agent import LIVE_PROMPT
+
+    async def run():
+        s = _session()
+        await s.live_start()
+        try:
+            a = s.live
+            assert a.prompt() == LIVE_PROMPT
+            resolved, err = await a._resolve_line("swipe left")
+            assert resolved is None and err
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())

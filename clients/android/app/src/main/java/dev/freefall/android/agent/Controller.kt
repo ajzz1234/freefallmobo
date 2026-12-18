@@ -362,6 +362,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         unstop()
         addChat("You", t)
         remember(t)
+        note("you (${if (spoken) "spoken" else "typed"}, planner): $t")
         s.sendText(t, spoken = spoken)
     }
 
@@ -802,6 +803,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     override fun liveTranscript(role: String, text: String, final: Boolean) {
         if (final && text.isNotBlank()) {
             addChat(if (role == "user") "You" else "Freefall", text)
+            note(if (role == "user") "you (Live): $text" else "Live said: $text")
             if (role == "user") unstop() else main.post { overlay?.reply(text) }
         }
     }

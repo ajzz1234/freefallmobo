@@ -148,6 +148,10 @@ def test_android_instant_navigation(text, keys):
         ("scroll left", "scroll 270 600 -324 0"),
         ("swipe up", "scroll 270 600 0 510"),
         ("swipe down", "scroll 270 600 0 -510"),
+        ("Swipe, left.", "scroll 270 600 324 0"),  # dictation's comma
+        ("swipe the screen left", "scroll 270 600 324 0"),
+        ("next photo", "scroll 270 600 324 0"),
+        ("show me the previous picture", "scroll 270 600 -324 0"),
     ],
 )
 def test_android_swipes_are_instant(text, line):

@@ -25,7 +25,7 @@ from typing import Any
 
 from PIL import Image, ImageChops
 
-from .. import draw
+from .. import draw, instant
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
@@ -53,6 +53,36 @@ Tools:
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+
+# The Android phone (platform "android"): touches, phone keys, apps by name,
+# and swipes as plain words (`swipe left`), so a sideways swipe never depends
+# on the model finding a target or picking the sign of a scroll.
+LIVE_PROMPT_ANDROID = """You are Freefall, a voice and screen assistant on the user's Android phone. You hear the user live and see their phone screen as a video (about one frame per second; the newest frame is the current screen).
+
+Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+
+Tools:
+- act(lines): run Freefall command lines in order, one per item:
+    click @"target"   (a tap)       click @"target" right   (a long press)       double @"target"
+    swipe left | swipe right | swipe up | swipe down   (one swipe across the middle of the screen)
+    type "text"       press KEY     open "App name"       wait 300
+  KEY: back, home, recents, allapps, notifications, return, backspace.
+  @"target" is a short description of a visible element ("search field", "Gallery icon", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  The swipe words are the finger's direction: swipe left shows the next photo, page or home screen; swipe right the previous one; swipe up scrolls a list down; swipe down scrolls it up. When the user says swipe or scroll, use these lines exactly.
+  To open an app, write open "Name" (open "Gallery", open "Swiggy"), even when its icon is on screen. press allapps shows the list of all apps (app drawer, Apps screen, app library). press home shows the home screen, press recents the recent apps.
+  To fill a field: click @"the field", then type "text", then press return if it should submit. In many apps the search bar is only a button that opens a search page: click it, wait 800, then type.
+- find(target): check whether an element exists and where; returns a ref like t1.
+- check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
+- say(text): show a short message on screen (for things the user must read).
+- draw(lines): draw on the user's screen to show where, never acting, one line per item:
+    circle @"target" 30    step 1 @"target" "Type here"    label @"target" "This one"    arrow 40 40 @"target"
+    answer "a written answer with details"    clear
+  @"target" becomes the target's centre. Drawings fade after a few seconds.
+- task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
+
+If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+
+_SWIPE_LINE = re.compile(r"^(?:swipe|flick)\s+(?:to\s+(?:the\s+)?)?(?:left|right|up|down)$", re.I)
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -316,13 +346,20 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        await self.backend.connect(self.prompt(), TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
             asyncio.create_task(self._frames()),
             asyncio.create_task(self._audio()),
         ]
+
+    def on_android(self) -> bool:
+        return getattr(self.s, "platform", None) == "android"
+
+    def prompt(self) -> str:
+        """The Live instructions for the client's platform (a phone or a computer)."""
+        return LIVE_PROMPT_ANDROID if self.on_android() else LIVE_PROMPT
 
     async def close(self) -> None:
         self.closed = True
@@ -623,6 +660,16 @@ class LiveAgent:
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        if self.on_android() and _SWIPE_LINE.match(line.rstrip(" .!")):
+            # `swipe left`: the same swipe as the instant command, through the
+            # middle of the newest frame. No target to find, no sign to pick.
+            frame = self.s.ring.newest()
+            if frame is None:
+                return None, "no screen frame yet"
+            intent = instant.match(line, platform="android")
+            if intent is None or intent.kind != "scroll":
+                return None, f"bad line {line!r}"
+            return instant.plan(intent, frame.width, frame.height)[0], None
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line

@@ -74,8 +74,10 @@ _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|
 # photo or home page); scroll left/right names the content's. One swipe of
 # most of the screen: a page, a photo, a home screen.
 _SWIPE = re.compile(
-    r"^(?:swipe|flick)\s+(?:to\s+(?:the\s+)?)?(left|right|up|down)(?:\s+(?:once|one\s+time|a\s+page))?$"
-    r"|^scroll\s+(?:to\s+(?:the\s+)?)?(left|right)$",
+    r"^(?:swipe|flick|slide)\s+(?:(?:the|this)\s+(?:screen|page|photo|picture|pic|image)\s+)?(?:to(?:wards)?\s+(?:the\s+)?)?"
+    r"(left|right|up|down)(?:\s+(?:side|once|one\s+time|a\s+page|on\s+(?:the\s+)?screen))?$"
+    r"|^scroll\s+(?:to\s+(?:the\s+)?)?(left|right)$"
+    r"|^(?:go\s+to\s+|show(?:\s+me)?\s+)?(?:the\s+)?(next|previous|prev)\s+(?:photo|picture|pic|image|screen)$",
     re.I,
 )
 SWIPE_WIDTH = 0.6  # of the frame width: past half, so a pager turns its page
@@ -308,10 +310,13 @@ def match(
                 return None  # no such key on this platform: the model does it
             return Intent("press", keys=keys)
 
-    if resolve_platform(platform) == "android" and (sw := _SWIPE.match(low)):
-        finger, content = sw.group(1), sw.group(2)
+    # Dictation adds commas ("Swipe, left"): read the swipe without them.
+    if resolve_platform(platform) == "android" and (sw := _SWIPE.match(" ".join(low.replace(",", " ").split()))):
+        finger, content, step = sw.group(1), sw.group(2), sw.group(3)
         if content:  # scroll right: the content moves left, as the finger does
             finger = "left" if content == "right" else "right"
+        if step:  # the next photo comes in from the right: the finger moves left
+            finger = "left" if step == "next" else "right"
         if finger in ("left", "right"):
             return Intent("scroll", pages_x=1.0 if finger == "left" else -1.0)
         return Intent("scroll", pages=SWIPE_HEIGHT if finger == "up" else -SWIPE_HEIGHT)

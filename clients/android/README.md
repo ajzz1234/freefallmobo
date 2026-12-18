@@ -86,6 +86,11 @@ Sideways swipes flick (they lift while moving and do not pause), so pagers
 turn their page; vertical scrolls pause before lifting so lists stop where
 asked.
 
+Live (the waveform button) gets its own phone instructions: taps, long
+presses, `open "Name"`, the phone keys, and `swipe left/right/up/down` lines
+that make the same swipe as the instant command, with no target to find.
+Diagnostics' log marks every request "planner" or "Live".
+
 "Open app library", "open the app drawer" or "show all apps" opens the list
 of all apps at once (`press allapps`: home, then a swipe up).
 
