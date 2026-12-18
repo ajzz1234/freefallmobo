@@ -6,8 +6,8 @@ clients/android/RELEASE_HANDOFF.md exactly."
 ## Goal
 
 Create a GitHub Release on `ajzz1234/freefallmobo` named
-**Freefall for Android 0.3.4**, tag `android-v0.3.4`, marked pre-release,
-with the file `Freefall-android-0.3.4.apk` attached. Change nothing else:
+**Freefall for Android 0.3.5**, tag `android-v0.3.5`, marked pre-release,
+with the file `Freefall-android-0.3.5.apk` attached. Change nothing else:
 no code edits, no rebuild, no other branches, no pull request.
 
 ## Facts (do not change them)
@@ -16,9 +16,9 @@ no code edits, no rebuild, no other branches, no pull request.
 |---|---|
 | Repository | `ajzz1234/freefallmobo` |
 | Branch | `claude/android-port-1797574363` |
-| Tag | `android-v0.3.4` (points at the branch's latest commit) |
-| APK in the branch | `clients/android/release/Freefall-android-0.3.4.apk` (44,135,879 bytes) |
-| APK SHA-256 | `c8fb986f53e757bb4ed687b6cf25e790eff4e6588fa8f1c8063c39988c4bf172` |
+| Tag | `android-v0.3.5` (points at the branch's latest commit) |
+| APK in the branch | `clients/android/release/Freefall-android-0.3.5.apk` (44,135,879 bytes) |
+| APK SHA-256 | `8863c7dd928975d27e0de0acc9ab343c60075a779af6b7092ce1fcd2f5ec17ee` |
 | Script that does it | `clients/android/scripts/publish-release.sh` |
 
 The APK is already built and committed. Do **not** rebuild it: a new build
@@ -39,7 +39,7 @@ would have a different checksum, and this one is the file that was checked.
    It must end with `Dry run finished: nothing was changed` and show
    `APK checksum OK`. If it stops with `ERROR:`, stop and report the line.
 5. Publish: `bash clients/android/scripts/publish-release.sh`
-   It must end with `Done: https://github.com/ajzz1234/freefallmobo/releases/tag/android-v0.3.4`.
+   It must end with `Done: https://github.com/ajzz1234/freefallmobo/releases/tag/android-v0.3.5`.
 6. Report that link to the user.
 
 On Windows, run steps 4 and 5 in **Git Bash** (installed with Git for
@@ -57,21 +57,21 @@ git pull --ff-only origin claude/android-port-1797574363
 ```
 
 Check the checksum, and stop if it differs from the table above:
-- macOS or Linux: `shasum -a 256 clients/android/release/Freefall-android-0.3.4.apk`
-- Windows PowerShell: `Get-FileHash clients/android/release/Freefall-android-0.3.4.apk -Algorithm SHA256`
+- macOS or Linux: `shasum -a 256 clients/android/release/Freefall-android-0.3.5.apk`
+- Windows PowerShell: `Get-FileHash clients/android/release/Freefall-android-0.3.5.apk -Algorithm SHA256`
   (it prints the hash in capitals: compare ignoring case)
 
 Then:
 
 ```
-gh release create android-v0.3.4 clients/android/release/Freefall-android-0.3.4.apk --repo ajzz1234/freefallmobo --target claude/android-port-1797574363 --title "Freefall for Android 0.3.4" --prerelease --notes "Freefall for Android 0.3.4. Install: download the APK on the phone, allow installs from this source, open it, then Settings > Accessibility > Freefall: on. SHA-256: c8fb986f53e757bb4ed687b6cf25e790eff4e6588fa8f1c8063c39988c4bf172"
+gh release create android-v0.3.5 clients/android/release/Freefall-android-0.3.5.apk --repo ajzz1234/freefallmobo --target claude/android-port-1797574363 --title "Freefall for Android 0.3.5" --prerelease --notes "Freefall for Android 0.3.5. Install: download the APK on the phone, allow installs from this source, open it, then Settings > Accessibility > Freefall: on. SHA-256: 8863c7dd928975d27e0de0acc9ab343c60075a779af6b7092ce1fcd2f5ec17ee"
 ```
 
 If it says the release already exists, replace only the file:
-`gh release upload android-v0.3.4 clients/android/release/Freefall-android-0.3.4.apk --repo ajzz1234/freefallmobo --clobber`
+`gh release upload android-v0.3.5 clients/android/release/Freefall-android-0.3.5.apk --repo ajzz1234/freefallmobo --clobber`
 
-Check: `gh release view android-v0.3.4 --repo ajzz1234/freefallmobo` lists
-`Freefall-android-0.3.4.apk` with size 44135879.
+Check: `gh release view android-v0.3.5 --repo ajzz1234/freefallmobo` lists
+`Freefall-android-0.3.5.apk` with size 44135879.
 
 ## Errors and what they mean
 

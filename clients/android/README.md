@@ -64,6 +64,21 @@ accessibility service) and **Test typing**, with no model or key, and its
 log lists every action with what it did or why it failed, and for every tap
 what it landed on (`tap 540,1210 lands on TextView "Gallery" inside clickable ...`).
 
+Freefall's accessibility service is declared an accessibility tool
+(`isAccessibilityTool`): it is voice control for the whole phone. Android
+hides the screens of apps that guard against tapjacking
+(`filterTouchesWhenObscured`, Android 14+) from every service that is not a
+tool, so without it Freefall could not read or type in them (a search field
+"not on screen"). Diagnostics › Test controls shows whether Android applies it.
+
+`type "..."` waits up to 1.5 s for a text field (a tap that opens a search
+page takes a moment); with none at all it presses the app's search button
+(an id that says search, or text starting "Search") and waits for the field
+it opens. The error then says which: nothing readable in the app, the button
+it pressed, or how many items it read. `open "Name"` checks that the app came
+to the front; when Android ignored the launch it taps the app's icon on the
+home screen or the Apps screen instead.
+
 "Open app library", "open the app drawer" or "show all apps" opens the list
 of all apps at once (`press allapps`: home, then a swipe up).
 

@@ -484,7 +484,7 @@ class AgentService : AccessibilityService(), Device {
             is Touch.Key -> key(touch.action, pkg)
             is Touch.TypeText -> {
                 requireFront(pkg)
-                val f = focusedField(pkg)
+                val f = focusedField(pkg, waitMs = 1500, openSearch = true)
                 insert(f, touch.text)
                 "ime"
             }
@@ -575,36 +575,126 @@ class AgentService : AccessibilityService(), Device {
      * editable node in the app in front (some apps report input focus late or
      * on a container); else the only text field on screen, focused first.
      */
-    private fun focusedField(pkg: String?): AccessibilityNodeInfo {
+    /** What a look for the text field found: the field, or why there is none. */
+    private class FieldLook(val field: AccessibilityNodeInfo?, val editable: Int, val nodes: Int, val app: String?)
+
+    /**
+     * The text field keys and typing go to: the input-focused field, else a
+     * focused editable one in the app in front, else one inside the focused
+     * view, else the only one on screen (focused for the user). Null when
+     * none; `nodes` counts what the app lets Freefall read at all.
+     */
+    private fun lookForField(pkg: String?): FieldLook {
         val f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (f != null && f.isEditable) {
             if (pkg != null && f.packageName != pkg) throw LineError("off_target_element")
-            return f
+            return FieldLook(f, 1, 1, f.packageName?.toString())
         }
         val roots = appWindows().filter { it.isActive || it.isFocused }.mapNotNull { it.root }
             .ifEmpty { listOfNotNull(rootInActiveWindow) }
             .filter { pkg == null || it.packageName == pkg }
         val editable = mutableListOf<AccessibilityNodeInfo>()
+        var nodes = 0
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
-            if (n == null || depth > 50 || editable.size > 8) return
-            if (n.isEditable && n.isVisibleToUser && n.isEnabled) editable += n
+            if (n == null || depth > 50 || nodes > 3000) return
+            nodes++
+            if (n.isEditable && n.isVisibleToUser && n.isEnabled && editable.size < 9) editable += n
             for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
         }
         roots.forEach { walk(it, 0) }
-        editable.firstOrNull { it.isFocused }?.let { return it }
+        val app = roots.firstOrNull()?.packageName?.toString()
+        fun found(n: AccessibilityNodeInfo) = FieldLook(n, editable.size, nodes, app)
+        editable.firstOrNull { it.isFocused }?.let { return found(it) }
         // A field inside the focused view (a search bar wrapping its EditText).
-        f?.let { c -> editable.firstOrNull { e -> isInside(e, c) }?.let { return it } }
+        f?.let { c -> editable.firstOrNull { e -> isInside(e, c) }?.let { return found(it) } }
         if (editable.size == 1) {
             val only = editable[0]
             if (!only.isPassword) {
                 only.performAction(AccessibilityNodeInfo.ACTION_FOCUS) || only.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                return only
+                return found(only)
             }
         }
+        return FieldLook(null, editable.size, nodes, app)
+    }
+
+    /**
+     * The field to type in. `waitMs`: a tap that opens a search page or shows
+     * the keyboard takes a moment, so look again until then. `openSearch`
+     * (typing only): with no text field at all, press the app's search button
+     * (many apps show a button that opens the search page), then wait for the
+     * field it opens.
+     */
+    private fun focusedField(pkg: String?, waitMs: Long = 0, openSearch: Boolean = false): AccessibilityNodeInfo {
+        val start = System.currentTimeMillis()
+        var look = lookForField(pkg)
+        while (look.field == null && System.currentTimeMillis() - start < waitMs && !cancelled.get()) {
+            Thread.sleep(150)
+            look = lookForField(pkg)
+        }
+        look.field?.let { return it }
+        var pressed: String? = null
+        if (openSearch && look.editable == 0 && !cancelled.get()) {
+            pressed = pressSearch(pkg)
+            if (pressed != null) {
+                val opened = System.currentTimeMillis()
+                while (System.currentTimeMillis() - opened < 2500 && !cancelled.get()) {
+                    Thread.sleep(150)
+                    look = lookForField(pkg)
+                    look.field?.let { return it }
+                }
+            }
+        }
+        val app = look.app?.let { appName(it) } ?: "the app in front"
         throw LineError(
-            if (editable.isEmpty()) "bad_command: no text field on screen; tap the field you want to type in first"
-            else "bad_command: no text field has focus (${editable.size} on screen); tap the one to type in first",
+            when {
+                look.editable > 0 -> "bad_command: no text field has focus (${look.editable} on screen); tap the one to type in first"
+                look.nodes <= 3 -> "bad_command: $app shows Freefall nothing to type in (it hides its screen from " +
+                    "accessibility services: turn Freefall off and on in Settings > Accessibility, then try again)"
+                pressed != null -> "bad_command: pressed $pressed but no text field opened in $app; tap the search field first"
+                else -> "bad_command: no text field on screen in $app (${look.nodes} items read); tap the field you want to type in first"
+            },
         )
+    }
+
+    /**
+     * Press the search button of the app in front, if it has one: a visible,
+     * clickable control whose resource id says search, or whose text or
+     * description starts with "Search". Returns what was pressed, or null.
+     */
+    private fun pressSearch(pkg: String?): String? {
+        val roots = appWindows().filter { it.isActive || it.isFocused }.mapNotNull { it.root }
+            .ifEmpty { listOfNotNull(rootInActiveWindow) }
+            .filter { pkg == null || it.packageName == pkg }
+        var best: AccessibilityNodeInfo? = null
+        var bestTop = Int.MAX_VALUE
+        var seen = 0
+        fun searchy(n: AccessibilityNodeInfo): Boolean {
+            val text = (clean(n.text) ?: clean(n.contentDescription) ?: "").lowercase()
+            if (Regex("^(search|find)\\b").containsMatchIn(text)) return true
+            val raw = n.viewIdResourceName?.substringAfter(":id/") ?: return false
+            val words = raw.replace(Regex("([a-z0-9])([A-Z])"), "$1_$2").lowercase().split('_', '-', '.')
+            return words.none { it in NOT_SEARCH } && words.any { it in SEARCH_WORDS }
+        }
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 50 || seen > 3000) return
+            seen++
+            if (n.isVisibleToUser && !n.isPassword && searchy(n)) {
+                var c: AccessibilityNodeInfo? = n
+                var hops = 0
+                while (c != null && !c.isClickable && hops < 4) { c = c.parent; hops++ }
+                if (c != null && c.isClickable && c.isEnabled) {
+                    val top = Rect().also { c.getBoundsInScreen(it) }.top
+                    // The top-most one: the search bar, not a "search history" row lower down.
+                    if (top < bestTop) { best = c; bestTop = top }
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        roots.forEach { walk(it, 0) }
+        val b = best ?: return null
+        val name = clean(b.text) ?: clean(b.contentDescription) ?: clean(innerText(b)) ?:
+            b.viewIdResourceName?.substringAfter(":id/") ?: "the search button"
+        return if (b.performAction(AccessibilityNodeInfo.ACTION_CLICK)) "\"${name.take(40)}\"" else null
     }
 
     private fun isInside(inner: AccessibilityNodeInfo, outer: AccessibilityNodeInfo): Boolean {
@@ -753,7 +843,7 @@ class AgentService : AccessibilityService(), Device {
             }
             is KeyAction.Text -> {
                 requireFront(pkg)
-                val f = focusedField(pkg)
+                val f = focusedField(pkg, waitMs = 600)
                 f.refresh()
                 val cur = currentText(f)
                 var a = f.textSelectionStart.coerceIn(0, cur.length)
@@ -815,7 +905,7 @@ class AgentService : AccessibilityService(), Device {
             }
             is KeyAction.Insert -> {
                 requireFront(pkg)
-                insert(focusedField(pkg), k.text)
+                insert(focusedField(pkg, waitMs = 600), k.text)
                 return "ime"
             }
         }
@@ -843,9 +933,65 @@ class AgentService : AccessibilityService(), Device {
             ?: throw LineError("bad_command: no app named \"$t\" on this phone")
         val found = match.activityInfo.packageName
         if (pkg != null && found != pkg) throw LineError("off_target_app: in Private mode Freefall stays in ${appName(pkg)}")
-        val intent = pm.getLaunchIntentForPackage(found) ?: throw LineError("bad_command: ${match.loadLabel(pm)} cannot be opened")
+        val label = match.loadLabel(pm).toString()
+        val intent = pm.getLaunchIntentForPackage(found) ?: throw LineError("bad_command: $label cannot be opened")
+        if (frontPackage() == found) return "launcher" // already in front
         startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
-        return "launcher"
+        // Android can drop a launch without an error (a phone's own rules on
+        // starting apps from the background): check that it came to the front.
+        if (cameToFront(found, 3000)) return "launcher"
+        // Else tap its icon, as a person would: the home screen may always open apps.
+        val tapped = tapIcon(label)
+        if (tapped != null && cameToFront(found, 3000)) return "launcher-icon ($tapped)"
+        throw LineError(
+            "bad_command: $label did not open (Android ignored the launch" +
+                (if (tapped == null) ", and its icon is not on the home or Apps screen" else ", and tapping its icon did not open it") + ")",
+        )
+    }
+
+    /** `pkg` is the app in front within `ms` (checked every 100 ms). */
+    private fun cameToFront(pkg: String, ms: Long): Boolean {
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end && !cancelled.get()) {
+            if (frontPackage() == pkg) return true
+            Thread.sleep(100)
+        }
+        return frontPackage() == pkg
+    }
+
+    /**
+     * Tap an app's icon by its label: on the home screen, else on the Apps
+     * screen (home, then a swipe up). Returns where it was found, or null.
+     */
+    private fun tapIcon(label: String): String? {
+        fun clickLabel(): Boolean {
+            val want = label.trim().lowercase()
+            val roots = appWindows().mapNotNull { it.root }.ifEmpty { listOfNotNull(rootInActiveWindow) }
+            var hit: AccessibilityNodeInfo? = null
+            fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+                if (n == null || hit != null || depth > 40) return
+                val name = (clean(n.text) ?: clean(n.contentDescription))?.lowercase()
+                // Launchers add badges to the description ("Gallery, 3 notifications").
+                if (n.isVisibleToUser && name != null && (name == want || name.startsWith("$want,"))) hit = n
+                for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+            }
+            roots.forEach { walk(it, 0) }
+            var c = hit ?: return false
+            var hops = 0
+            while (!c.isClickable && hops < 4) { c = c.parent ?: break; hops++ }
+            if (c.isClickable && c.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            val r = Rect().also { (hit ?: c).getBoundsInScreen(it) }
+            perform(Touch.Tap(Pt(r.exactCenterX(), r.exactCenterY()), 1), Mode.DRIVE, null)
+            return true
+        }
+        if (!performGlobalAction(GLOBAL_ACTION_HOME)) return null
+        Thread.sleep(700)
+        if (cancelled.get()) return null
+        if (clickLabel()) return "home screen"
+        allApps()
+        Thread.sleep(700)
+        if (cancelled.get()) return null
+        return if (clickLabel()) "Apps screen" else null
     }
 
     override fun copyImage(png: ByteArray): String {

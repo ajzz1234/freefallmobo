@@ -632,6 +632,11 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         }
         worker.execute {
             val out = StringBuilder("accessibility service: on\n")
+            // Apps that guard against tapjacking hide their screens from services that are not tools.
+            val tool = if (android.os.Build.VERSION.SDK_INT >= 31) {
+                try { a.serviceInfo?.isAccessibilityTool } catch (e: Throwable) { null }
+            } else true // Android 11 and older hide nothing from services
+            out.append("accessibility tool (reads protected apps): ${when (tool) { true -> "yes"; false -> "NO: turn Freefall off and on in Settings › Accessibility"; else -> "unknown" }}\n")
             for ((name, action) in listOf(
                 "home" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME,
                 "recents" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS,
@@ -641,7 +646,11 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
                 out.append("press $name: ${if (ok) "OK" else "REFUSED by Android"}\n")
                 Thread.sleep(1200)
             }
-            out.append("front app now: ${a.frontPackage()}")
+            out.append("front app now: ${a.frontPackage()}\n")
+            // Opening an app the way the agent does (with its check that the app came to the front).
+            val opened = try { "OK via " + a.open("Settings", null) } catch (e: Throwable) { "FAILED: ${e.message}" }
+            out.append("open Settings: $opened")
+            Thread.sleep(800)
             note("test controls: ${out.toString().replace("\n", "; ")}")
             openApp()
             main.post { done(out.toString()) }

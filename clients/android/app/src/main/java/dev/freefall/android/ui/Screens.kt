@@ -675,7 +675,7 @@ fun Diagnostics(a: UiHost, resumes: Int, modifier: Modifier) {
         }
         Gap()
         GlassSection("Test what Freefall can do here") {
-            Caption("No model or key needed. Test controls goes Home, opens Recents, presses Back and comes back here. " +
+            Caption("No model or key needed. Test controls goes Home, opens Recents, presses Back, opens Settings and comes back here. " +
                 "Test typing types into the box below the way the agent does.")
             Gap(6)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
