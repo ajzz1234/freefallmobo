@@ -29,8 +29,13 @@ phone's Python packages from PyPI and from chaquo.com (Pillow). Install with
    screen's controls and taps, types and scrolls.
 3. Tap **Start** and allow screen capture (once per start; Android asks
    every time). A frosted glass pill stays on top of other apps: tap its
-   status to come back, tap the mic and speak (it sends after a pause; or hold
-   it and let go), ■ to stop and ▶ to resume the stopped task. Freefall's
+   status to come back, tap the mic once and speak, ■ to stop and ▶ to resume
+   the stopped task. With **Keep listening** on (Settings › Voice, the
+   default) the mic stays on: each thing you say runs as soon as you pause,
+   one task at a time (what you say during a task runs when it ends; "stop"
+   stops it), until you tap the mic again, press ■ or say "stop listening".
+   Freefall does not listen while it speaks, so it never hears itself. With
+   it off, the mic takes one command per tap (or hold it and let go). Freefall's
    replies and errors also show in small text under it, so a muted phone
    still shows what it said (tap the text to hide it).
 

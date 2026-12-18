@@ -57,6 +57,16 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             talkingState = v
             refreshPill()
         }
+    /**
+     * Keep listening (Settings › Voice, on by default): one tap on the mic and
+     * it listens, runs what it heard, and listens again, until the mic is
+     * tapped again, Stop is pressed, or the user says "stop listening".
+     */
+    var handsFree by mutableStateOf(false); internal set
+    /** Said while a task was running: sent when it ends (the brain runs one task at a time). */
+    @Volatile private var heldCommand: String? = null
+    private var handsFreeFailures = 0
+    private var handsFreeRound = 0
     /** Stop was pressed: the pill offers Resume until the user asks again. */
     @Volatile private var stoppedShown = false
     var live by mutableStateOf(false); internal set
@@ -112,8 +122,9 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         o.talking(talkingState)
         o.state(when {
             stoppedShown -> BubbleView.State.STOPPED
-            talkingState -> BubbleView.State.LISTENING
-            label in IDLE_LABELS || label.isEmpty() || phase != Phase.READY -> BubbleView.State.IDLE
+            talkingState && !handsFree -> BubbleView.State.LISTENING
+            label in IDLE_LABELS || label.isEmpty() || phase != Phase.READY ->
+                if (handsFree) BubbleView.State.LISTENING else BubbleView.State.IDLE
             else -> BubbleView.State.WORKING
         })
     }
@@ -400,6 +411,10 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
      * by itself after a pause (the phone's recognizer) or tap again to send.
      */
     override fun talkDown() {
+        if (handsFree) {
+            pauseHandsFree("Paused · tap the mic to listen")
+            return
+        }
         if (talking) {
             ignoreUp = true
             finishTalk()
@@ -422,6 +437,10 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         }
         voice.stopSpeaking()
         unstop()
+        if (app.settings.keepListening) {
+            startHandsFree()
+            return
+        }
         talking = true
         talkStartedAt = System.currentTimeMillis()
         main.post { overlay?.status("Listening…") }
@@ -461,6 +480,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     }
 
     override fun talkUp() {
+        if (handsFree) return // a tap toggles hands-free; letting go changes nothing
         if (!talking || ignoreUp) { ignoreUp = false; return }
         // A short tap: keep listening (tap again to send, or the phone's recognizer ends by itself).
         if (System.currentTimeMillis() - talkStartedAt < 600) {
@@ -511,6 +531,131 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         }
     }
 
+    // ---------------------------------------------------------- hands-free
+
+    private fun startHandsFree() {
+        handsFree = true
+        handsFreeFailures = 0
+        heldCommand = null
+        talking = true
+        note("keep listening: on")
+        listenAgain()
+    }
+
+    /** Stop listening (mic tapped, Stop, "stop listening", disconnected or the recognizer keeps failing). */
+    private fun pauseHandsFree(status: String) {
+        if (!handsFree) return
+        handsFree = false
+        handsFreeRound++
+        heldCommand = null
+        if (talkOnPhone) voice.cancelListening() else voice.stopMic()
+        talking = false
+        partial = ""
+        note("keep listening: off ($status)")
+        main.post { overlay?.status(status) }
+        refreshPill()
+    }
+
+    /** One more utterance: after Freefall's own voice has finished, so it never hears itself. */
+    private fun listenAgain() {
+        if (!handsFree) return
+        val s = session
+        if (s == null) {
+            pauseHandsFree("Not connected · tap the mic")
+            return
+        }
+        if (voice.speakingNow) {
+            main.postDelayed({ listenAgain() }, 300)
+            return
+        }
+        val round = ++handsFreeRound
+        talkOnPhone = usePhoneSpeech()
+        talkStartedAt = System.currentTimeMillis()
+        if (!talkOnPhone) {
+            listenWithBrain(s, round)
+            return
+        }
+        partial = ""
+        main.post { overlay?.status(heldCommand?.let { "Next: “${it.take(30)}” · listening" } ?: "Listening…") }
+        // A recognizer that never answers (some phones' services) must not leave hands-free stuck.
+        worker.schedule({ main.post { if (handsFree && round == handsFreeRound) { voice.cancelListening(); listenAgain() } } },
+            70, TimeUnit.SECONDS)
+        voice.listenOnPhone(app.settings.language,
+            partial = { partial = it; overlay?.status("“$it”") },
+            log = { note(it) }) { text, why ->
+            if (!handsFree || round != handsFreeRound) return@listenOnPhone
+            partial = ""
+            when {
+                !text.isNullOrBlank() -> { handsFreeFailures = 0; heardHandsFree(text) }
+                why == null -> {} // silence: listen again
+                else -> {
+                    handsFreeFailures++
+                    note("hands-free: $why")
+                    if (handsFreeFailures >= 3 || why.startsWith("Freefall may not use") ||
+                        why.startsWith("This phone has no speech recognizer")) {
+                        addChat("Error", why)
+                        pauseHandsFree("Mic paused: ${why.take(60)}")
+                        return@listenOnPhone
+                    }
+                }
+            }
+            main.postDelayed({ listenAgain() }, if (why != null) 800L else 200L)
+        }
+    }
+
+    /**
+     * Hands-free on the brain's speech-to-text: the mic stays open and only
+     * speech goes to the brain, one utterance at a time (Vad), never silence.
+     */
+    private fun listenWithBrain(s: ClientSession, round: Int) {
+        if (!voice.micAllowed()) {
+            pauseHandsFree("Allow the microphone for Freefall")
+            return
+        }
+        val vad = dev.freefall.android.core.Vad()
+        main.post { overlay?.status("Listening…") }
+        s.beginTalk()
+        val ok = voice.startMic { pcm ->
+            if (!handsFree || round != handsFreeRound) return@startMic
+            if (voice.speakingNow) { vad.reset(); return@startMic }
+            when (val o = vad.feed(pcm)) {
+                is dev.freefall.android.core.Vad.Out.Begin -> {
+                    o.audio.forEach { s.sendAudio(it) }
+                    main.post { overlay?.status("Hearing you…") }
+                }
+                is dev.freefall.android.core.Vad.Out.Speech -> s.sendAudio(o.audio)
+                is dev.freefall.android.core.Vad.Out.End -> {
+                    s.sendAudio(o.audio)
+                    s.endAudio()
+                    s.beginTalk()
+                    main.post { overlay?.status("Listening…") }
+                }
+                else -> {}
+            }
+        }
+        if (!ok) pauseHandsFree("The microphone did not start (another app may be using it)")
+    }
+
+    /** What hands-free heard: a command, "stop", or "stop listening". */
+    private fun heardHandsFree(text: String) {
+        val t = text.trim()
+        val low = t.lowercase().trimEnd('.', '!', '?')
+        if (STOP_LISTENING.matches(low)) {
+            addChat("You", t)
+            pauseHandsFree("Paused · tap the mic to listen")
+            return
+        }
+        val busy = !(label in IDLE_LABELS || label.isEmpty())
+        if (busy && !STOP_WORDS.matches(low)) {
+            // One task at a time: this one runs when the current one ends.
+            heldCommand = t
+            note("next, after this task: $t")
+            main.post { overlay?.status("Next: “${t.take(30)}”") }
+            return
+        }
+        send(t, spoken = true)
+    }
+
     fun toggleLive() {
         val s = session ?: return
         if (live) {
@@ -524,6 +669,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             return
         }
         unstop()
+        pauseHandsFree("Live is on")
         s.startLive(app.settings.liveProvider, app.settings.speak)
         voice.startMic(live = true) { s.sendAudio(it) }
         live = true
@@ -550,6 +696,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
 
     override fun stopPressed() {
         voice.stopSpeaking(); voice.stopPlaying()
+        pauseHandsFree("Stopped · tap the mic to listen")
         // A mic left open would turn the next tap into "send what you heard".
         if (talking) {
             if (talkOnPhone) voice.cancelListening() else voice.stopMic()
@@ -712,6 +859,12 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             restartWhenIdle = false
             main.post { restartSession() }
         }
+        if (label in IDLE_LABELS && handsFree) {
+            heldCommand?.let { next ->
+                heldCommand = null
+                main.postDelayed({ if (handsFree) send(next, spoken = true) }, 300)
+            }
+        }
         main.post {
             overlay?.status(if (stoppedShown) "Stopped · ▶ resumes" else if (detail.isNullOrBlank()) label else "$label · $detail")
         }
@@ -721,7 +874,18 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         addChat("Freefall", text)
         // The reply in small text on the pill: readable with the sound off.
         main.post { overlay?.reply(text) }
-        if (app.settings.speak && !live) voice.speak(text)
+        if (app.settings.speak && !live) {
+            voice.speak(text)
+            // Hands-free: drop a listen that has heard nothing yet, so the reply is
+            // not taken for a command; listening starts again once it has been said.
+            if (handsFree && talkOnPhone) main.post {
+                if (handsFree && partial.isEmpty()) {
+                    voice.cancelListening()
+                    handsFreeRound++
+                    main.postDelayed({ listenAgain() }, 300)
+                }
+            }
+        }
     }
 
     override fun task(data: JSONObject) {
@@ -779,6 +943,26 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
 
     override fun error(code: String, message: String, speechFallback: Boolean) {
         note("error $code: $message")
+        if (handsFree && !talkOnPhone && (speechFallback || code == "audio")) {
+            // Hands-free on the brain's speech: a cough or a door is "No speech
+            // heard"; keep listening. A real speech failure moves to the phone's recognizer.
+            if (!speechFallback && message.startsWith("No speech heard")) return
+            brainSpeechBroken = true
+            voice.stopMic()
+            handsFreeRound++
+            val text = "The brain could not turn your speech into text. ${Problems.explain(message)}" +
+                if (usePhoneSpeech()) " Still listening, with the phone's recognizer." else ""
+            addChat("Error", text)
+            main.post { overlay?.reply(text) }
+            if (usePhoneSpeech()) main.postDelayed({ listenAgain() }, 300)
+            else pauseHandsFree("Mic paused: speech to text failed")
+            return
+        }
+        if (handsFree && message.startsWith("busy")) {
+            // Heard while a task runs (the brain's speech path): only "stop" acts then.
+            main.post { overlay?.status("Busy · say stop, or wait") }
+            return
+        }
         if (speechFallback || code == "audio") {
             talking = false
             brainSpeechBroken = true
@@ -828,6 +1012,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     }
 
     override fun closed(reason: String?) {
+        pauseHandsFree("Disconnected · tap the mic")
         frameTask?.cancel(false)
         session = null
         if (talking && !talkOnPhone) { voice.stopMic(); talking = false } // its audio had nowhere to go
@@ -839,6 +1024,10 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     companion object {
         /** Labels the brain shows when no task runs. */
         val IDLE_LABELS = setOf("Listening", "Paused", "Ready")
+        /** Hands-free: these turn the mic off. */
+        val STOP_LISTENING = Regex("(?:please\\s+)?(?:stop|pause|end)\\s+listening|mic(?:rophone)?\\s+off|go\\s+to\\s+sleep|that'?s\\s+all")
+        /** Hands-free: these go to the brain at once, even while a task runs (it stops the task). */
+        val STOP_WORDS = Regex("(?:please\\s+)?(?:stop|cancel|halt|enough|stop\\s+it|stop\\s+that|never\\s*mind|ruko|bas)")
         /** Refusals the brain recovers from by itself (it re-reads the screen or checks again). */
         private val QUIET_ERRORS = listOf(
             "ax_focus_failed", "stale_target", "no_frame_mapping", "denied:", "bad_command: stopped by the user",

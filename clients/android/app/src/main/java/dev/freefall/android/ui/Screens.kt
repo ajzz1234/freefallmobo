@@ -531,11 +531,16 @@ fun SettingsScreen(a: UiHost, modifier: Modifier) {
             var lang by remember { mutableStateOf(s.language) }
             var live by remember { mutableStateOf(s.liveProvider) }
             var speak by remember { mutableStateOf(s.speak) }
+            var keep by remember { mutableStateOf(s.keepListening) }
+            ToggleRow("Keep listening",
+                "Tap the mic once: it keeps listening and runs each thing you say, until you tap it again, press Stop, " +
+                    "or say \"stop listening\". Off: tap the mic for each command.", keep) { keep = it; s.keepListening = it }
+            Gap(6)
             Text("Speech to text", style = MaterialTheme.typography.bodyLarge)
             Gap(6)
             ConnectedChoice(listOf("auto", "phone", "brain"), speech,
                 { mapOf("auto" to "Auto", "phone" to "Phone", "brain" to "Brain")[it]!! }) { speech = it; s.speech = it }
-            Caption("Tap the mic and speak: it sends after a pause (or hold it, and let go to send). Auto uses the phone's recognizer, and the brain's speech-to-text (OpenAI or Gemini key) when the phone's fails.")
+            Caption("Each command is sent after a pause (with Keep listening off you can also hold the mic, and let go to send). Auto uses the phone's recognizer, and the brain's speech-to-text (OpenAI or Gemini key) when the phone's fails.")
             val langs = listOf("" to "Detect automatically", "en" to "English", "es" to "Spanish", "fr" to "French", "de" to "German",
                 "pt" to "Portuguese", "ar" to "Arabic", "hi" to "Hindi", "zh" to "Chinese", "ja" to "Japanese", "ko" to "Korean", "ru" to "Russian")
             DropField("Language", langs.firstOrNull { it.first == lang }?.second ?: lang, langs, { it.second }) {

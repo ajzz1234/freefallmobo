@@ -64,6 +64,10 @@ class Settings(context: Context) {
     var speak: Boolean
         get() = p.getBoolean("speak", false)
         set(v) = putB("speak", v)
+    /** The mic keeps listening after each command until it is tapped again (hands-free). */
+    var keepListening: Boolean
+        get() = p.getBoolean("keepListening", true)
+        set(v) = putB("keepListening", v)
 
     var liveProvider: String
         get() = str("liveProvider", Providers.live.first().first)

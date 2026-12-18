@@ -317,8 +317,20 @@ class Voice(private val ctx: Context) {
 
     /** Replies that came while the phone's text-to-speech was still starting. */
     private val pendingSpeech = mutableListOf<String>()
+    /** A reply was just handed to text-to-speech, which takes a moment to start talking. */
+    @Volatile private var speakGraceUntil = 0L
 
-    fun speak(text: String) = main.post {
+    /** Freefall's own voice is (about to be) playing: hands-free listening waits, so it never hears itself. */
+    val speakingNow: Boolean
+        get() = System.currentTimeMillis() < speakGraceUntil || voicePlaying() ||
+            try { tts?.isSpeaking == true } catch (_: Exception) { false }
+
+    fun speak(text: String) {
+        speakGraceUntil = System.currentTimeMillis() + 1200
+        speakOnMain(text)
+    }
+
+    private fun speakOnMain(text: String) = main.post {
         val t = tts
         if (t == null) {
             pendingSpeech += text
