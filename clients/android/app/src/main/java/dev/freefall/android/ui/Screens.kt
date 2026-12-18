@@ -254,7 +254,7 @@ fun Onboarding(a: UiHost, resumes: Int, done: () -> Unit) {
                                 PermissionLine("Accessibility", "How Freefall sees the screen and taps for you. Settings › Accessibility › Freefall.",
                                     a.accessibilityOn(), "Open") { a.openAccessibility() }
                                 PermissionLine("Notifications", "Shows that Freefall is running, with Stop.", a.notifyOn(), "Allow") { a.askNotifications() }
-                                PermissionLine("Microphone", "Optional: hold the mic to talk to it.", a.micOn(), "Allow") { a.askMicrophone() }
+                                PermissionLine("Microphone", "Optional: tap the mic to talk to it.", a.micOn(), "Allow") { a.askMicrophone() }
                                 Caption("When you start, Android asks to share your screen: choose the entire screen.")
                             }
                             PillButton("Continue", Modifier.fillMaxWidth(), accent = true, enabled = a.accessibilityOn()) { step = 3 }
@@ -298,7 +298,7 @@ private fun modeIcon(m: Mode) = when (m) {
 }
 
 private fun modeNote(m: Mode) = when (m) {
-    Mode.DRY_RUN -> "Plans and shows where it would tap. Touches nothing."
+    Mode.DRY_RUN -> "Plans and shows where it would tap. Touches nothing: pick Phone (or One app) to let it act."
     Mode.GUIDE -> "Shows you how, with arrows and notes. Never acts."
     Mode.BACKGROUND -> "Acts only in the app you pick, only while it is on screen."
     Mode.DRIVE -> "Uses the whole phone like you would. Asks before sending, buying or deleting."
@@ -404,7 +404,7 @@ fun Home(a: UiHost, resumes: Int, modifier: Modifier) {
         if (c.chat.isEmpty()) item {
             GlassCard(Modifier.fillMaxWidth().padding(vertical = 10.dp), tint = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)) {
                 Text("Ask for something", style = MaterialTheme.typography.titleMedium)
-                Caption("“Turn on dark mode”, “find a pizza place nearby”, “reply to Sam that I'm late”. Hold the mic to talk.")
+                Caption("“Turn on dark mode”, “find a pizza place nearby”, “reply to Sam that I'm late”. Tap the mic and speak.")
             }
         }
         itemsIndexed(c.chat, key = { i, l -> "${l.at}-$i" }) { _, line ->
@@ -521,7 +521,7 @@ fun SettingsScreen(a: UiHost, modifier: Modifier) {
             Gap(6)
             ConnectedChoice(listOf("auto", "phone", "brain"), speech,
                 { mapOf("auto" to "Auto", "phone" to "Phone", "brain" to "Brain")[it]!! }) { speech = it; s.speech = it }
-            Caption("Auto: the brain's speech-to-text with an OpenAI key, else the phone's recognizer.")
+            Caption("Tap the mic and speak: it sends after a pause (or hold it, and let go to send). Auto uses the phone's recognizer, and the brain's speech-to-text (OpenAI or Gemini key) when the phone's fails.")
             val langs = listOf("" to "Detect automatically", "en" to "English", "es" to "Spanish", "fr" to "French", "de" to "German",
                 "pt" to "Portuguese", "ar" to "Arabic", "hi" to "Hindi", "zh" to "Chinese", "ja" to "Japanese", "ko" to "Korean", "ru" to "Russian")
             DropField("Language", langs.firstOrNull { it.first == lang }?.second ?: lang, langs, { it.second }) {
@@ -539,7 +539,7 @@ fun SettingsScreen(a: UiHost, modifier: Modifier) {
             ToggleRow("Ask before sending, buying or deleting", null, confirm) { confirm = it; s.confirmations = it }
             ToggleRow("App notes", "Short notes the model keeps about apps it learned to use.", notes) { notes = it; s.appNotes = it }
             ToggleRow("Drawings", "Arrows, boxes and notes on screen.", draw) { draw = it; s.draw = it }
-            ToggleRow("Floating bubble", "Status, hold-to-talk and Stop over other apps.", bubble) { bubble = it; s.bubble = it }
+            ToggleRow("Floating bubble", "Status, talk and Stop over other apps.", bubble) { bubble = it; s.bubble = it }
             ToggleRow("Volume down twice stops Freefall", null, vol) { vol = it; s.volumeStop = it }
             if (s.driveConsent) TextButton(onClick = { s.driveConsent = false; if (s.mode == Mode.DRIVE) s.mode = Mode.DRY_RUN }) {
                 Text("Withdraw consent for Phone mode")
@@ -633,6 +633,7 @@ fun Diagnostics(a: UiHost, resumes: Int, modifier: Modifier) {
         appendLine("capture: ${c.captureNote ?: "screen capture"}")
         appendLine("error: ${c.error}")
         appendLine("brain: $status")
+        appendLine("speech: ${c.speechReport()}")
         if (imports.isNotEmpty()) appendLine(imports)
         appendLine("--- app log"); c.log.takeLast(60).forEach { appendLine(it) }
         appendLine("--- brain log"); appendLine(brainLog.lines().takeLast(120).joinToString("\n"))

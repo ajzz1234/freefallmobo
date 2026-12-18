@@ -26,6 +26,9 @@ import dev.freefall.android.ui.MainActivity
 class FreefallService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /** The foreground types this service runs with now. */
+    private var types = 0
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_QUIT -> {
@@ -34,12 +37,25 @@ class FreefallService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_MIC -> {
+                // Microphone allowed after Start, and the app is in front now: add the type,
+                // or Android gives the mic only silence while another app is in front.
+                if (types and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE == 0 &&
+                    checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    try {
+                        foreground(types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                        types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    } catch (_: Exception) {
+                    }
+                }
+                micType = types and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0
+            }
             else -> {
                 val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
                 @Suppress("DEPRECATION")
                 val data: Intent? = intent?.getParcelableExtra(EXTRA_DATA)
                 // specialUse exists from Android 14; before it a service needs no type.
-                var types = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+                types = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
                 if (data != null) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                     types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -51,6 +67,7 @@ class FreefallService : Service() {
                     types = types and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE.inv()
                     foreground(types)
                 }
+                micType = types and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0
                 var projection: MediaProjection? = null
                 if (data != null) {
                     projection = try {
@@ -66,6 +83,7 @@ class FreefallService : Service() {
     }
 
     override fun onDestroy() {
+        micType = false
         FreefallApp.get().controller.let { if (it.active) it.stop() }
         super.onDestroy()
     }
@@ -102,6 +120,10 @@ class FreefallService : Service() {
 
     companion object {
         const val ACTION_QUIT = "dev.freefall.android.QUIT"
+        const val ACTION_MIC = "dev.freefall.android.MIC"
+        /** The running service may use the microphone while other apps are in front. */
+        @Volatile var micType = false
+            private set
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         private const val CHANNEL = "running"
@@ -111,6 +133,12 @@ class FreefallService : Service() {
             val i = Intent(ctx, FreefallService::class.java).putExtra(EXTRA_CODE, code)
             if (data != null) i.putExtra(EXTRA_DATA, data)
             ctx.startForegroundService(i)
+        }
+
+        /** Call while the app is in front, after the microphone was allowed. */
+        fun refreshMic(ctx: Context) {
+            if (micType || !FreefallApp.get().controller.active) return
+            ctx.startService(Intent(ctx, FreefallService::class.java).setAction(ACTION_MIC))
         }
 
         fun quit(ctx: Context) {

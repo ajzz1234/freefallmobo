@@ -25,6 +25,7 @@ import dev.freefall.android.core.SessionConfig
 import dev.freefall.android.core.SessionUi
 import dev.freefall.android.core.Touch
 import dev.freefall.android.core.WsTransport
+import dev.freefall.android.data.Problems
 import dev.freefall.android.data.Providers
 import dev.freefall.android.ui.MainActivity
 import org.json.JSONArray
@@ -32,6 +33,7 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** One line of the conversation shown in the app. */
 data class ChatLine(val who: String, val text: String, val at: Long = System.currentTimeMillis())
@@ -70,8 +72,19 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     /** Compose state (thread-safe), so Start/Quit follows it by itself. */
     internal var running by mutableStateOf(false)
     private var retries = 0
-    private var phoneSpeech = false
+    /** Each connect is a new generation; callbacks of an older session are dropped. */
+    private val generation = AtomicInteger()
+    private var retryTask: ScheduledFuture<*>? = null
+    /** The brain has speech-to-text this session (session.created "stt" is not off). */
+    @Volatile private var brainStt = false
+    /** This run, the brain's speech-to-text failed (no key, no credit...): use the phone's. */
+    @Volatile private var brainSpeechBroken = false
+    /** This run, every recognizer on the phone failed: use the brain's if it has one. */
+    @Volatile private var phoneSpeechBroken = false
     private var talkOnPhone = false
+    private var talkStartedAt = 0L
+    /** The press that ended a tap-to-talk utterance: its release does nothing more. */
+    private var ignoreUp = false
     private var lastHash = 0
     private var lastSent = 0L
 
@@ -141,19 +154,26 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     /** Settings changed: open a new session with them (restarting the brain if needed). */
     fun restartSession() {
         if (!running) return
-        worker.execute {
-            session?.close()
-            session = null
-        }
-        connect()
+        val old = session
+        session = null
+        retries = 0
+        connect() // a new generation first, so closing the old session is not taken for a lost one
+        worker.execute { old?.close() }
     }
 
-    private fun connect() = worker.execute {
-        if (!running) return@execute
+    private fun connect() {
+        val my = generation.incrementAndGet()
+        retryTask?.cancel(false)
+        retryTask = null
+        worker.execute { connect(my) }
+    }
+
+    private fun connect(my: Int) {
+        if (!running || my != generation.get()) return
         val a = agent ?: AgentService.instance
         if (a == null) {
             fail("Turn on Freefall in Settings > Accessibility first: it is how Freefall sees the screen and taps.")
-            return@execute
+            return
         }
         phase = Phase.STARTING_BRAIN
         label = "Starting the brain"
@@ -161,9 +181,9 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             app.brain.ensure()
         } catch (e: Exception) {
             fail(e.message ?: "The brain did not start.")
-            return@execute
+            return
         }
-        if (!running) return@execute
+        if (!running) return
         phase = Phase.CONNECTING
         label = "Connecting"
         val s = app.settings
@@ -185,14 +205,35 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         val (sw, sh) = a.screenSize()
         WsTransport.connect(
             "ws://127.0.0.1:${run.port}/v1/session",
-            makeSession = { t -> ClientSession(cfg, t, device, this) },
+            makeSession = { t -> ClientSession(cfg, t, device, Link(my)) },
             onOpen = { cs ->
-                session = cs
-                cs.frontChanged(a.frontPackage(), a.frontPackage()?.let { a.appName(it) })
-                cs.start(sw, sh)
+                if (!running || my != generation.get()) {
+                    cs.close() // replaced while it connected
+                } else {
+                    val prev = session
+                    session = cs
+                    if (prev != null && prev !== cs) prev.close()
+                    cs.frontChanged(a.frontPackage(), a.frontPackage()?.let { a.appName(it) })
+                    cs.start(sw, sh)
+                }
             },
-            onFail = { why -> retryOrFail("Could not connect to the brain: $why") },
+            onFail = { why -> if (my == generation.get()) retryOrFail("Could not connect to the brain: $why") },
         )
+    }
+
+    /**
+     * One session's view of the controller. Only the newest session may report
+     * that it closed or failed: an older one (closed on purpose by a restart)
+     * must not drop the session that replaced it or start another reconnect.
+     */
+    private inner class Link(private val gen: Int) : SessionUi by this@Controller {
+        private fun current() = gen == generation.get()
+        override fun sessionCreated(data: JSONObject) { if (current()) this@Controller.sessionCreated(data) }
+        override fun error(code: String, message: String, speechFallback: Boolean) {
+            if (current()) this@Controller.error(code, message, speechFallback)
+        }
+        override fun stopped(why: String) { if (current()) this@Controller.stopped(why) }
+        override fun closed(reason: String?) { if (current()) this@Controller.closed(reason) }
     }
 
     private fun retryOrFail(why: String) {
@@ -201,7 +242,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         if (retries < 3) {
             retries++
             label = "Reconnecting"
-            worker.schedule({ connect() }, 1500L * retries, TimeUnit.MILLISECONDS)
+            retryTask = worker.schedule({ connect() }, 1500L * retries, TimeUnit.MILLISECONDS)
         } else fail(why)
     }
 
@@ -284,48 +325,98 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         app.settings.history = out.toString()
     }
 
-    private fun usePhoneSpeech(): Boolean = when (app.settings.speech) {
-        "phone" -> true
-        "brain" -> phoneSpeech
-        else -> phoneSpeech || !app.secrets.has("OPENAI_API_KEY")
+    /**
+     * Phone recognizer or the brain's speech-to-text. Auto prefers the phone's
+     * (free, no key, works with any model) and uses the brain's when the phone
+     * has none or all of its recognizers failed; each falls back to the other
+     * after it fails, for the rest of this run.
+     */
+    /** Diagnostics: the speech setting, what this phone has and what failed this run. */
+    fun speechReport(): String =
+        "setting=${app.settings.speech} next=${if (usePhoneSpeech()) "phone" else "brain"} brain_stt=$brainStt " +
+            "brain_failed=$brainSpeechBroken phone_failed=$phoneSpeechBroken mic_in_background=${FreefallService.micType} " +
+            "recognizers=${voice.recognizers()}"
+
+    private fun usePhoneSpeech(): Boolean {
+        val phoneOk = voice.recognizerAvailable && !phoneSpeechBroken
+        val brainOk = brainStt && !brainSpeechBroken
+        return when (app.settings.speech) {
+            "phone" -> true
+            "brain" -> !brainOk && voice.recognizerAvailable
+            else -> phoneOk || !brainOk
+        }
     }
 
+    /**
+     * The mic: hold to talk (release sends), or tap once to talk and let it end
+     * by itself after a pause (the phone's recognizer) or tap again to send.
+     */
     override fun talkDown() {
-        val s = session ?: return
-        if (live || talking) return
+        if (talking) {
+            ignoreUp = true
+            finishTalk()
+            return
+        }
+        ignoreUp = false
+        val s = session
+        if (s == null) {
+            error = if (running) "Not connected to the brain yet. Wait for Ready, then try again." else "Tap Start first."
+            return
+        }
+        if (live) return
         if (!voice.micAllowed()) {
             error = "Allow the microphone for Freefall to talk to it."
             return
         }
         voice.stopSpeaking()
         talking = true
+        talkStartedAt = System.currentTimeMillis()
         main.post { overlay?.status("Listening…") }
         talkOnPhone = usePhoneSpeech()
         if (talkOnPhone) {
-            if (!voice.recognizerAvailable) {
-                talking = false
-                error = "This phone has no speech recognizer. Save an OpenAI key to use the brain's speech-to-text."
-                return
-            }
             partial = ""
-            voice.listenOnPhone(app.settings.language, partial = { partial = it; overlay?.status("“$it”") }) { text, why ->
+            voice.listenOnPhone(app.settings.language,
+                partial = { partial = it; overlay?.status("“$it”") },
+                log = { note(it) }) { text, why ->
                 talking = false
                 partial = ""
-                if (!text.isNullOrBlank()) send(text, spoken = true) else {
-                    main.post { overlay?.status(why ?: "Did not hear anything") }
-                    why?.let { error = it }
+                when {
+                    !text.isNullOrBlank() -> send(text, spoken = true)
+                    why == null -> main.post { overlay?.status("Did not hear anything") }
+                    else -> {
+                        main.post { overlay?.status("Speech failed") }
+                        if (!why.startsWith("Freefall may not use") && !why.contains("stopped (")) phoneSpeechBroken = true
+                        val next = if (phoneSpeechBroken && brainStt && !brainSpeechBroken)
+                            " Next time the brain's speech-to-text is used." else ""
+                        error = why + next
+                        addChat("Error", why + next)
+                    }
                 }
             }
         } else {
             s.beginTalk()
             if (!voice.startMic { s.sendAudio(it) }) {
                 talking = false
-                error = "The microphone did not start."
+                error = "The microphone did not start (another app may be using it)."
+                return
             }
+            // Tap to talk on the brain's path: send after 30 s at most.
+            val started = talkStartedAt
+            worker.schedule({ if (talking && talkStartedAt == started && !talkOnPhone) finishTalk() }, 30, TimeUnit.SECONDS)
         }
     }
 
     override fun talkUp() {
+        if (!talking || ignoreUp) { ignoreUp = false; return }
+        // A short tap: keep listening (tap again to send, or the phone's recognizer ends by itself).
+        if (System.currentTimeMillis() - talkStartedAt < 600) {
+            main.post { overlay?.status(if (talkOnPhone) "Listening… (stops after a pause)" else "Listening… tap to send") }
+            return
+        }
+        finishTalk()
+    }
+
+    private fun finishTalk() {
         if (!talking) return
         if (talkOnPhone) voice.stopListening() else {
             voice.stopMic()
@@ -347,7 +438,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             return
         }
         s.startLive(app.settings.liveProvider, app.settings.speak)
-        voice.startMic { s.sendAudio(it) }
+        voice.startMic(live = true) { s.sendAudio(it) }
         live = true
     }
 
@@ -387,6 +478,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
 
     override fun sessionCreated(data: JSONObject) {
         retries = 0
+        brainStt = data.optString("stt", "off").let { it.isNotEmpty() && it != "off" }
         phase = Phase.READY
         label = "Ready"
         error = null
@@ -454,11 +546,14 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     override fun ink(data: JSONObject, mapping: Mapping?) { overlay?.ink(data, mapping) }
 
     override fun error(code: String, message: String, speechFallback: Boolean) {
-        if (speechFallback) {
-            phoneSpeech = true
-            addChat("Freefall", "The brain could not turn speech into text, so the phone's recognizer is used now. Hold the mic and say it again.")
-        } else addChat("Error", message.ifEmpty { code })
         note("error $code: $message")
+        if (speechFallback || code == "audio") {
+            talking = false
+            brainSpeechBroken = true
+            val then = if (voice.recognizerAvailable && !phoneSpeechBroken)
+                " The phone's recognizer is used now: tap the mic and say it again." else ""
+            addChat("Error", "The brain could not turn your speech into text. ${Problems.explain(message)}$then")
+        } else addChat("Error", Problems.explain(message.ifEmpty { code }))
         if (code == "not_ours") fail(message)
     }
 
@@ -472,7 +567,8 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     }
 
     override fun liveActivity(who: String, active: Boolean, interrupted: Boolean) {
-        if (interrupted || (who == "user" && active)) voice.stopPlaying()
+        // Only a real barge-in stops the voice (the mic sends silence while it plays, so this is the user).
+        if (interrupted) voice.stopPlaying()
     }
 
     override fun voiceOut(pcm: ByteArray) {
@@ -490,6 +586,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     override fun closed(reason: String?) {
         frameTask?.cancel(false)
         session = null
+        if (talking && !talkOnPhone) { voice.stopMic(); talking = false } // its audio had nowhere to go
         if (running) retryOrFail("The session ended${reason?.let { ": $it" } ?: ""}")
     }
 

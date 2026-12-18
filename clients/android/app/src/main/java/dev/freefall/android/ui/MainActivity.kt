@@ -38,13 +38,18 @@ class MainActivity : ComponentActivity(), UiHost {
     /** Bumped on resume so permission rows refresh after a trip to Settings. */
     private var resumes by mutableIntStateOf(0)
 
-    private val askMic = registerForActivityResult(ActivityResultContracts.RequestPermission()) { resumes++ }
+    private val askMic = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> resumes++; if (ok) FreefallService.refreshMic(this) }
     private val askNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) { resumes++ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        lifecycle.addObserver(LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) resumes++ })
+        lifecycle.addObserver(LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_RESUME) {
+                resumes++
+                if (micOn()) FreefallService.refreshMic(this)
+            }
+        })
         setContent { Root() }
     }
 

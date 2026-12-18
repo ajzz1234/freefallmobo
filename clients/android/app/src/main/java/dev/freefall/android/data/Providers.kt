@@ -66,7 +66,18 @@ object Providers {
             "gemini-live" to "GEMINI_API_KEY", "gemini" to "GEMINI_API_KEY",
             "openai-realtime" to "OPENAI_API_KEY", "realtime" to "OPENAI_API_KEY", "openai" to "OPENAI_API_KEY",
         )[liveVendor]
-        return listOfNotNull(provider.keyEnv, liveKey, "OPENAI_API_KEY").distinct()
+        // OpenAI or else Gemini: the brain's speech-to-text (and OpenAI its safety checker).
+        return listOfNotNull(provider.keyEnv, liveKey, "OPENAI_API_KEY", "GEMINI_API_KEY").distinct()
+    }
+
+    /**
+     * The brain's speech-to-text: its default (OpenAI) with an OpenAI key,
+     * Gemini's with only a Gemini key, else none (the phone's recognizer).
+     */
+    fun sttArgs(hasOpenAi: Boolean, hasGemini: Boolean): List<String> = when {
+        hasOpenAi -> emptyList()
+        hasGemini -> listOf("--stt", "gemini")
+        else -> emptyList()
     }
 
     /**

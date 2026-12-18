@@ -28,3 +28,12 @@ class ModeTest {
         assertEquals(Mode.DRY_RUN, Providers.effectiveMode(Mode.DRY_RUN, real, false, false))
     }
 }
+
+class SttTest {
+    @Test fun brainSpeechFollowsTheKeys() {
+        assertEquals(emptyList<String>(), Providers.sttArgs(hasOpenAi = true, hasGemini = true))
+        assertEquals(listOf("--stt", "gemini"), Providers.sttArgs(hasOpenAi = false, hasGemini = true))
+        assertEquals(emptyList<String>(), Providers.sttArgs(hasOpenAi = false, hasGemini = false))
+        assertEquals(true, Providers.brainKeyEnvs(Providers.named("OpenRouter"), "gemini-live:gemini-live-1").contains("GEMINI_API_KEY"))
+    }
+}

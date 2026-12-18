@@ -29,7 +29,7 @@ phone's Python packages from PyPI and from chaquo.com (Pillow). Install with
    screen's controls and taps, types and scrolls.
 3. Tap **Start** and allow screen capture (once per start; Android asks
    every time). A bubble stays on top of other apps: tap it to come back,
-   hold 🎙 to talk, ■ to stop.
+   tap 🎙 and speak (it sends after a pause; or hold it and let go), ■ to stop.
 
 Stop at once: **■** on the bubble, **Stop** in the notification, or
 **volume down twice** within a second (once interrupts the current step,
@@ -50,6 +50,12 @@ The app never widens a mode: Phone without consent falls back to One app
 when an app is picked, else to Dry run; One app without an app falls back to
 Dry run (`Providers.effectiveMode`, `ModeTest`).
 
+Keys: an OpenAI API key needs API credit (platform.openai.com > Billing);
+a ChatGPT plan (Go, Plus, Pro) does not include it. A Gemini key from
+aistudio.google.com/apikey has a free tier. Errors from a provider are shown
+with what to do first, then the provider's own words; Diagnostics shows the
+speech path in use and every recognizer attempt.
+
 Always, in every mode: password fields are painted black before a screenshot
 leaves the phone, and nothing goes anywhere but the model you chose (plus
 OpenAI's speech-to-text if you saved an OpenAI key for voice; otherwise the
@@ -65,7 +71,7 @@ phone's own recognizer hears you).
 | Keys | Global actions (back, home, recents, notifications, quick settings), and on the focused field: set text, selection, IME enter, copy, cut, paste. Keys and aliases: `src/freefall/act/keys.py` (`ANDROID_KEYS`) |
 | Open | URLs by intent, apps by their launcher label |
 | Draw | An accessibility overlay: boxes, arrows, ink, step badges, cards, the companion dot and tap ripples |
-| Voice | 24 kHz mic to the brain's speech-to-text, or the phone's recognizer; spoken answers with the phone's TTS or the live voice model |
+| Voice | Auto: the phone's recognizer (each recognition service on the phone is tried in turn: default, on-device, then every installed one), and the brain's speech-to-text (OpenAI, or Gemini with only a Gemini key) when the phone's fails; each falls back to the other. Spoken answers with the phone's TTS, or Live's voice: then the mic uses the echo canceller and sends silence while the voice plays, so the model never hears itself |
 
 ## UI
 

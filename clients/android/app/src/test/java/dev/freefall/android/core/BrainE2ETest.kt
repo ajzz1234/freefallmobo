@@ -39,7 +39,10 @@ class BrainE2ETest {
         return d
     }
 
-    private fun startBrain(port: Int, token: String, provider: String = "fake:demo"): List<String> {
+    private fun startBrain(
+        port: Int, token: String, provider: String = "fake:demo",
+        args: List<String> = listOf("--decider", "local", "--stt", "off"), keys: Map<String, String> = emptyMap(),
+    ): List<String> {
         val python = System.getenv("FREEFALL_PYTHON")
         assumeTrue("FREEFALL_PYTHON not set", !python.isNullOrEmpty())
         val root = repo()
@@ -49,8 +52,8 @@ class BrainE2ETest {
             .put("port", port)
             .put("token", token)
             .put("provider", provider)
-            .put("keys", JSONObject())
-            .put("args", org.json.JSONArray(listOf("--decider", "local", "--stt", "off")))
+            .put("keys", JSONObject(keys as Map<*, *>))
+            .put("args", org.json.JSONArray(args))
         val script = """
             import sys, time, json
             sys.path[:0] = [${pyStr(File(root, "src").path)}, ${pyStr(File(root, "clients/android/app/src/main/python").path)}]
@@ -206,5 +209,51 @@ class BrainE2ETest {
         val deadline = System.currentTimeMillis() + 10_000
         while (ui.errors.isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(100)
         assertTrue(ui.errors.toString(), ui.errors.any { it.startsWith("dry_run_only") })
+    }
+
+    /**
+     * Probe (FREEFALL_PROBE_PROVIDER=gemini:...): the brain started exactly as the
+     * app starts it (no extra args), Phone mode, a real provider with a dummy key.
+     * Prints everything that comes back. Not an assertion test.
+     */
+    @Test
+    fun probeRealProviderAsThePhoneStartsIt() {
+        val spec = System.getenv("FREEFALL_PROBE_PROVIDER")
+        assumeTrue(!spec.isNullOrEmpty())
+        val port = freePort()
+        val token = Owner.randomHex(32)
+        val keyEnv = System.getenv("FREEFALL_PROBE_KEY_ENV") ?: "GEMINI_API_KEY"
+        val log = startBrain(port, token, spec!!, args = (System.getenv("FREEFALL_PROBE_ARGS") ?: "").split(" ").filter { it.isNotEmpty() }, keys = mapOf(keyEnv to "AIzaDummyKeyForProbe0000000000000000000"))
+        val ui = object : SessionUi {
+            override fun sessionCreated(data: JSONObject) = println("CREATED $data")
+            override fun acting(cmdId: String, line: String, at: Pt?) = println("ACT $line")
+            override fun say(text: String) = println("SAY $text")
+            override fun task(data: JSONObject) = println("TASK $data")
+            override fun label(label: String, detail: String?) = println("LABEL $label $detail")
+            override fun error(code: String, message: String, speechFallback: Boolean) = println("ERROR $code $message fallback=$speechFallback")
+            override fun closed(reason: String?) = println("CLOSED $reason")
+            override fun log(line: String) = println("LOG $line")
+            override fun stopped(why: String) = println("STOPPED $why")
+        }
+        val s = connect(port, SessionConfig(mode = Mode.DRIVE, driveConsent = true, ownerToken = token), ui, NoDevice())
+        Thread.sleep(2000)
+        val frame = jpeg(540, 1200)
+        s.offerFrame(frame, 540, 1200, 1080, 2400, s.now(), "com.android.launcher")
+        if (System.getenv("FREEFALL_PROBE_AUDIO") != null) {
+            // 1.5 s of a 440 Hz tone, PCM16 24 kHz mono, in 100 ms chunks, as the mic sends it.
+            s.beginTalk()
+            repeat(15) { c ->
+                val pcm = ByteArray(4800)
+                for (i in 0 until 2400) {
+                    val v = (Math.sin(2 * Math.PI * 440 * (c * 2400 + i) / 24000.0) * 8000).toInt()
+                    pcm[2 * i] = v.toByte(); pcm[2 * i + 1] = (v shr 8).toByte()
+                }
+                s.sendAudio(pcm)
+            }
+            s.endAudio()
+        } else s.sendText(System.getenv("FREEFALL_PROBE_TEXT") ?: "go to the home screen")
+        repeat(40) { Thread.sleep(300); s.offerFrame(frame, 540, 1200, 1080, 2400, s.now(), "com.android.launcher") }
+        println("BRAIN LOG:\n" + log.joinToString("\n"))
+        s.close()
     }
 }

@@ -164,7 +164,7 @@ private fun MicButton(talking: Boolean, onDown: () -> Unit, onUp: () -> Unit) {
     }, contentAlignment = Alignment.Center) {
         MorphingShape(MaterialShapes.Cookie9Sided, MaterialShapes.Sunny, p,
             if (talking) scheme.tertiaryContainer else scheme.primaryContainer, Modifier.size(52.dp), rotation = if (talking) turn else 0f)
-        Icon(Icons.Rounded.Mic, "Hold to talk", tint = if (talking) scheme.onTertiaryContainer else scheme.onPrimaryContainer)
+        Icon(Icons.Rounded.Mic, "Talk: tap, or hold", tint = if (talking) scheme.onTertiaryContainer else scheme.onPrimaryContainer)
     }
 }
 
