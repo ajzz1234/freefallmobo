@@ -71,13 +71,31 @@ object Providers {
     }
 
     /**
-     * The brain's speech-to-text: its default (OpenAI) with an OpenAI key,
-     * Gemini's with only a Gemini key, else none (the phone's recognizer).
+     * The brain's speech-to-text, from the same company as the chosen model
+     * when it has a key: Gemini's with Gemini, OpenAI's (the brain's default)
+     * with OpenAI. Any other model: OpenAI's with an OpenAI key, else
+     * Gemini's, else none (the phone's own recognizer).
      */
-    fun sttArgs(hasOpenAi: Boolean, hasGemini: Boolean): List<String> = when {
+    fun sttArgs(hasOpenAi: Boolean, hasGemini: Boolean, provider: Provider? = null): List<String> = when {
+        provider?.vendor == "gemini" && hasGemini -> listOf("--stt", "gemini")
+        provider?.vendor == "openai" && hasOpenAi -> emptyList()
         hasOpenAi -> emptyList()
         hasGemini -> listOf("--stt", "gemini")
         else -> emptyList()
+    }
+
+    /**
+     * The brain's safety checker (the decider: "is this step done?", "may this
+     * line run?"). Its default is an OpenAI model, which needs an OpenAI key
+     * with credit even when the user picked another company; a checker that
+     * fails falls back to offline rules. So it runs on the model the user
+     * chose (`structured:<spec>`, JSON answers), except with OpenAI (the
+     * brain's own default) and the scripted demo (offline rules).
+     */
+    fun deciderArgs(provider: Provider, spec: String): List<String> = when (provider.vendor) {
+        "openai" -> emptyList()
+        "fake" -> listOf("--decider", "local")
+        else -> listOf("--decider", "structured:$spec")
     }
 
     /**

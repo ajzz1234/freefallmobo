@@ -7,7 +7,7 @@ package dev.freefall.android.core
  * focused text field (enter, delete, select all, clipboard, cursor moves).
  */
 sealed class KeyAction {
-    enum class Global { BACK, HOME, RECENTS, NOTIFICATIONS, QUICK_SETTINGS }
+    enum class Global { BACK, HOME, RECENTS, NOTIFICATIONS, QUICK_SETTINGS, ALL_APPS }
     enum class Edit { ENTER, BACKSPACE, FORWARD_DELETE, SELECT_ALL, COPY, CUT, PASTE }
     enum class Dir { LEFT, RIGHT, UP, DOWN }
 
@@ -52,6 +52,8 @@ object Keys {
         "appswitch" to "recents", "app_switch" to "recents", "appswitcher" to "recents",
         "notification" to "notifications", "quick_settings" to "quicksettings",
         "go_back" to "back",
+        "all_apps" to "allapps", "appdrawer" to "allapps", "app_drawer" to "allapps", "apps" to "allapps",
+        "applibrary" to "allapps", "app_library" to "allapps", "appsscreen" to "allapps", "apps_screen" to "allapps",
     )
     private val MODIFIERS = setOf("ctrl", "shift", "alt", "fn")
 
@@ -74,6 +76,7 @@ object Keys {
                 "recents" -> KeyAction.System(KeyAction.Global.RECENTS)
                 "notifications" -> KeyAction.System(KeyAction.Global.NOTIFICATIONS)
                 "quicksettings" -> KeyAction.System(KeyAction.Global.QUICK_SETTINGS)
+                "allapps" -> KeyAction.System(KeyAction.Global.ALL_APPS)
                 "return" -> KeyAction.Text(KeyAction.Edit.ENTER)
                 "delete" -> KeyAction.Text(KeyAction.Edit.BACKSPACE)
                 "forwarddelete" -> KeyAction.Text(KeyAction.Edit.FORWARD_DELETE)
@@ -102,6 +105,6 @@ object Keys {
 
     fun unsupported(keys: List<String>) =
         "bad_command: ${keys.joinToString("+")} is not a key on this Android phone. Use press back, home, recents, " +
-            "notifications, quicksettings, return, backspace, del, tab, escape, left, right, up, down, ctrl+a, ctrl+c, " +
+            "notifications, quicksettings, allapps, return, backspace, del, tab, escape, left, right, up, down, ctrl+a, ctrl+c, " +
             "ctrl+x or ctrl+v, or tap what you need"
 }

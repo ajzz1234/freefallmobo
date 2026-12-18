@@ -34,6 +34,8 @@ class ClientSessionTest {
         val performed = CopyOnWriteArrayList<Touch>()
         val acted = CopyOnWriteArrayList<Pair<AxElement, AxAction>>()
         val axOnly = CopyOnWriteArrayList<Boolean>()
+        val actedIn = CopyOnWriteArrayList<String?>()
+        val hits = CopyOnWriteArrayList<Pt>()
         var focused: AxFocus? = null
         val opened = CopyOnWriteArrayList<String>()
         var nodes: List<AxNode> = emptyList()
@@ -42,6 +44,7 @@ class ClientSessionTest {
         override fun focus(pkg: String?): AxFocus? = focused
         override fun axAct(element: AxElement, action: AxAction, pkg: String?, axOnly: Boolean): String {
             acted += element to action
+            actedIn += pkg
             this.axOnly += axOnly
             return "ax-press"
         }
@@ -55,6 +58,10 @@ class ClientSessionTest {
             return "launcher"
         }
         override fun copyImage(png: ByteArray) = "clipboard"
+        override fun hitAt(at: Pt): String? {
+            hits += at
+            return "Button \"Gallery\" (clickable) in com.launcher"
+        }
         override fun cancel() {
             cancels++
         }
@@ -114,7 +121,7 @@ class ClientSessionTest {
         assertEquals("screen", d.getString("capture"))
         assertEquals(1080, d.getJSONArray("displays").getJSONObject(0).getInt("width_pt"))
         val caps = d.getJSONArray("capabilities").toString()
-        assertTrue(caps.contains("draw") && caps.contains("ax.query") && !caps.contains("ax.elements"))
+        assertTrue(caps.contains("draw") && caps.contains("ax.query") && caps.contains("ax.elements"))
     }
 
     @Test
@@ -217,6 +224,45 @@ class ClientSessionTest {
         assertEquals(AxAction.Press, d.acted.single().second)
         assertEquals(listOf(true), d.axOnly.toList()) // the brain's fast path: AX only, never a tap
         assertTrue(r.getJSONObject(1).getString("error").startsWith("off_target_app"))
+    }
+
+    @Test
+    fun phoneModeSendsTheFrontAppsTablesAndActsByIdInThatApp() {
+        val t = FakeTransport()
+        val d = FakeDevice()
+        d.nodes = listOf(
+            AxNode("button", title = "Gallery", owner = "com.launcher", rect = intArrayOf(10, 10, 50, 20), handle = 1),
+            AxNode("field", title = "PIN", owner = "com.launcher", secure = true, rect = intArrayOf(10, 40, 50, 20)),
+        )
+        val logs = CopyOnWriteArrayList<String>()
+        val ui = object : SessionUi {
+            override fun log(line: String) { logs += line }
+        }
+        val s = ClientSession(SessionConfig(mode = Mode.DRIVE, driveConsent = true), t, d, ui)
+        s.start(1080, 2400)
+        val create = t.next(Ev.SESSION_CREATE).getJSONObject("data")
+        assertEquals("screen", create.getString("capture"))
+        assertTrue(!create.has("target_app"))
+        s.onText(brain(Ev.SESSION_CREATED, JSONObject().put("session", "s_1").put("brain", "b")))
+        s.offerFrame(ByteArray(1), 540, 1200, 1080, 2400, 0.0, "com.launcher")
+        t.next(Ev.FRAME_META)
+        val table = t.next(Ev.AX_ELEMENTS).getJSONObject("data")
+        val els = table.getJSONArray("elements")
+        assertEquals(1, els.length()) // never a password field
+        assertEquals("Gallery", els.getJSONObject(0).getString("title"))
+        s.onText(
+            commands("press #1", "click 100 200", mode = Mode.DRIVE) { i, c ->
+                if (i == 0) c.put("element", JSONObject().put("table", table.getString("table")).put("n", 1))
+            },
+        )
+        val r = results(t)
+        assertTrue(r.getJSONObject(0).toString(), r.getJSONObject(0).getBoolean("ok"))
+        assertEquals(AxAction.Press, d.acted.single().second)
+        assertEquals(listOf<String?>("com.launcher"), d.actedIn.toList()) // only in the app the table came from
+        assertTrue(r.getJSONObject(1).getBoolean("ok"))
+        // A pixel tap logs what it lands on.
+        assertEquals(1, d.hits.size)
+        assertTrue(logs.toString(), logs.any { it.contains("lands on Button \"Gallery\"") })
     }
 
     @Test

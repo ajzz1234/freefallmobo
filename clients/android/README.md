@@ -47,7 +47,7 @@ over). **Quit** in the notification ends the session and the brain.
 | dry-run | Dry run | Plans and draws what it would do; touches nothing. Always the mode of Demo. |
 | guide | Guide | Explains, points and draws on top of your screen; never taps. |
 | background | One app | Acts only in the app you pick (Private mode), only while that app is in front: frames show only its windows (the rest is black), the element table holds only its controls, and every action is refused if another app comes in front. Android has no input that reaches an app behind another one, so unlike on the computer it does **not** act while you use something else. |
-| drive | Phone | Uses the whole phone like you would. Needs the consent the app asks for once. With **Ask before acting** on, asks before sending, buying, deleting, or pressing Enter or typing where it cannot tell what has focus (confirm card on top of the screen). |
+| drive | Phone | Uses the whole phone like you would. Needs the consent the app asks for once. With every screenshot the model also gets the app in front's buttons and fields as an element table (never password fields, nothing off screen), so it taps them by id (`press #N`, `type #N "..."`) instead of guessing pixels. With **Ask before acting** on, asks before sending, buying, deleting, or pressing Enter or typing where it cannot tell what has focus (confirm card on top of the screen). |
 
 **Ask before acting** (Home, under the modes, and Settings): off is full
 control: nothing is asked any more, except quitting or closing an app; the
@@ -61,7 +61,17 @@ Enter there searches without asking; Enter in any other text field asks.
 
 Diagnostics has **Test controls** (Home, Recents, Back straight through the
 accessibility service) and **Test typing**, with no model or key, and its
-log lists every action with what it did or why it failed.
+log lists every action with what it did or why it failed, and for every tap
+what it landed on (`tap 540,1210 lands on TextView "Gallery" inside clickable ...`).
+
+"Open app library", "open the app drawer" or "show all apps" opens the list
+of all apps at once (`press allapps`: home, then a swipe up).
+
+The safety checker (the brain's decider) and its speech-to-text use the
+company of the model you picked when there is a key for it: with Gemini,
+`structured:gemini:<model>` and Gemini's speech-to-text, so a saved OpenAI key
+without credit is not used for them. With OpenAI they stay on the brain's
+OpenAI defaults; Demo uses the offline checker.
 
 The app never widens a mode: Phone without consent falls back to One app
 when an app is picked, else to Dry run; One app without an app falls back to
@@ -76,7 +86,7 @@ speech path in use and every recognizer attempt.
 Always, in every mode: password fields are painted black before a screenshot
 leaves the phone, and nothing goes anywhere but the model you chose (plus
 OpenAI's speech-to-text if you saved an OpenAI key for voice; otherwise the
-phone's own recognizer hears you).
+phone's own recognizer hears you; with Gemini picked, Gemini's).
 
 ## How it maps to the computer clients
 

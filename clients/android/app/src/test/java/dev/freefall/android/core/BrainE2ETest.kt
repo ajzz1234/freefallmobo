@@ -126,7 +126,9 @@ class BrainE2ETest {
 
     class NoDevice : Device {
         val performed = CopyOnWriteArrayList<Touch>()
-        override fun tree(pkg: String?, m: Mapping) = emptyList<AxNode>()
+        // One button on screen: the brain gets an element table with every frame.
+        override fun tree(pkg: String?, m: Mapping) =
+            listOf(AxNode("button", title = "Search", owner = "com.example", rect = intArrayOf(200, 580, 140, 40), handle = 1))
         override fun axAct(element: AxElement, action: AxAction, pkg: String?, axOnly: Boolean) = throw LineError("no")
         override fun perform(touch: Touch, mode: Mode, pkg: String?): String {
             performed += touch
@@ -182,6 +184,8 @@ class BrainE2ETest {
         assertTrue(ui.acted.toString(), ui.acted.any { it.startsWith("click 270 600") })
         assertTrue(ui.said.toString(), ui.said.any { it.contains("dry run") })
         assertTrue("dry-run posts nothing", device.performed.isEmpty())
+        // The brain took the Phone screen's element tables (no target app): no error.
+        assertTrue(ui.errors.toString(), ui.errors.isEmpty())
         s.close()
     }
 

@@ -173,6 +173,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         override fun copyImage(png: ByteArray) = a().copyImage(png)
         override fun cancel() { (agent ?: AgentService.instance)?.cancel() }
         override fun focus(pkg: String?): AxFocus? = (agent ?: AgentService.instance)?.focus(pkg)
+        override fun hitAt(at: Pt): String? = (agent ?: AgentService.instance)?.hitAt(at)
     }
 
     // --------------------------------------------------------- start, stop

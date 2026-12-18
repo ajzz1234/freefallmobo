@@ -50,6 +50,8 @@ interface Device {
     fun cancel()
     /** The focused element of the bound app (or the app in front), never a value. */
     fun focus(pkg: String?): AxFocus? = null
+    /** For the log: what is under a screen point (`button "Gallery" in com.app`), or null. */
+    fun hitAt(at: Pt): String? = null
 }
 
 /** What the session shows and asks: the overlay and the app's screens. */
@@ -127,7 +129,9 @@ class ClientSession(
     private var expectedProof: String? = null
     private var seq = 0L
     private val frames = ArrayDeque<Pair<Long, Mapping>>()
-    private val tables = ArrayDeque<Pair<String, List<AxElement>>>()
+    /** A table sent to the brain: its id, its elements and the package they belong to. */
+    private class Table(val name: String, val elements: List<AxElement>, val owner: String?)
+    private val tables = ArrayDeque<Table>()
     private var lastTable: Pair<List<AxElement>, Pair<Int, Int>>? = null
     private var tableSerial = 0
     private val queue = ArrayDeque<JSONObject>()
@@ -178,7 +182,9 @@ class ClientSession(
         val modes = JSONArray().put(Mode.DRY_RUN.wire)
         if (cfg.mode != Mode.DRY_RUN) modes.put(cfg.mode.wire)
         val caps = JSONArray().put("ax.query").put("live").put("voice.out").put("routines")
-        if (cfg.privatePackage != null) caps.put("ax.elements")
+        // Element tables in every mode: the bound app's (Private), or the app in
+        // front (Phone), so the model taps real buttons and fields by id.
+        caps.put("ax.elements")
         if (cfg.draw) {
             caps.put("draw")
             // The overlay is in what MediaProjection captures: the model sees its own marks.
@@ -343,7 +349,7 @@ class ClientSession(
             val m = Mapping(width, height, screenW, screenH)
             frames.addLast(s to m)
             while (frames.size > KEEP_FRAMES) frames.removeFirst()
-            if (cfg.privatePackage != null) sendTable(s, m)
+            sendTable(s, m)
         }
 
     private fun sendTable(s: Long, m: Mapping) {
@@ -354,14 +360,16 @@ class ClientSession(
             return
         }
         val (elements, truncated) = Elements.table(tree, cfg.privatePackage, m.frameW, m.frameH)
+        // Whose elements these are: the bound app, or the app that was in front.
+        val owner = cfg.privatePackage ?: tree.firstNotNullOfOrNull { it.owner }
         val size = m.frameW to m.frameH
         val last = lastTable
         if (last != null && last.second == size && last.first.size == elements.size &&
             last.first.indices.all { last.first[it].wireEquals(elements[it]) } && tables.isNotEmpty()
         ) {
             // Same elements: the handles may be newer, keep them for acting.
-            val (name, _) = tables.removeLast()
-            tables.addLast(name to elements)
+            val name = tables.removeLast().name
+            tables.addLast(Table(name, elements, owner))
             send(
                 Ev.AX_ELEMENTS,
                 JSONObject().put("table", name).put("frame_seq", s).put("frame", JSONArray().put(m.frameW).put(m.frameH))
@@ -371,7 +379,7 @@ class ClientSession(
         }
         tableSerial++
         val name = "t$tableSerial"
-        tables.addLast(name to elements)
+        tables.addLast(Table(name, elements, owner))
         while (tables.size > KEEP_TABLES) tables.removeFirst()
         lastTable = elements to size
         val data = JSONObject().put("table", name).put("frame_seq", s).put("frame", JSONArray().put(m.frameW).put(m.frameH))
@@ -543,6 +551,11 @@ class ClientSession(
         if (cfg.mode == Mode.DRY_RUN) {
             return JSONObject().put("via", "dry-run").put("planned", JSONArray(touches.map { it.describe() }))
         }
+        // What a tap lands on, read before it: the log then shows a miss plainly.
+        val hit = if (at != null && touches.any { it is Touch.Tap || it is Touch.LongPress }) {
+            try { device.hitAt(at) } catch (_: Throwable) { null }
+        } else null
+        if (at != null && hit != null) ui.log("tap ${at.x.toInt()},${at.y.toInt()} lands on $hit")
         var via = "noop"
         for (t in touches) {
             if (stopped) throw LineError("bad_command: interrupted by the user")
@@ -625,13 +638,12 @@ class ClientSession(
 
     private fun elementRect(c: JSONObject): IntArray? {
         val r = c.optJSONObject("element") ?: return null
-        val table = tables.firstOrNull { it.first == r.optString("table") }?.second ?: return null
+        val table = tables.firstOrNull { it.name == r.optString("table") }?.elements ?: return null
         val el = table.firstOrNull { it.n == r.optInt("n") } ?: return null
         return intArrayOf(el.x, el.y, el.w, el.h)
     }
 
     private fun runElement(c: JSONObject, line: Line): JSONObject {
-        val pkg = cfg.privatePackage ?: throw LineError("no_target_app")
         val r = c.optJSONObject("element") ?: throw LineError("bad_command: element line without a table")
         val n = when (line) {
             is Line.PressElement -> line.n
@@ -640,8 +652,11 @@ class ClientSession(
             else -> throw LineError("bad_command")
         }
         if (n != r.optInt("n")) throw LineError("bad_command: element id differs from the table reference")
-        val table = tables.firstOrNull { it.first == r.optString("table") }?.second ?: throw LineError("stale_target")
-        val el = table.firstOrNull { it.n == n } ?: throw LineError("stale_target")
+        val held = tables.firstOrNull { it.name == r.optString("table") } ?: throw LineError("stale_target")
+        val el = held.elements.firstOrNull { it.n == n } ?: throw LineError("stale_target")
+        // Private mode: only the bound app. Phone mode: the app the table was read
+        // from, which must still be in front (else the re-read below finds nothing).
+        val pkg = cfg.privatePackage ?: held.owner
         // Re-read: the element must still be there with the same role, name and frame.
         val m = frames.peekLast()?.second ?: throw LineError("no_frame_mapping")
         val (now, _) = Elements.table(device.tree(pkg, m), pkg, m.frameW, m.frameH)

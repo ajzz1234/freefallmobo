@@ -287,6 +287,7 @@ GLOBAL_COMBOS = {
         {"recents"},
         {"notifications"},
         {"quicksettings"},
+        {"allapps"},
     ],
 }
 

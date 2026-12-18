@@ -347,6 +347,51 @@ class AgentService : AccessibilityService(), Device {
         return AxFocus(role, title.take(80), if (f.isPassword) "secure" else null)
     }
 
+    /**
+     * For the log: the smallest visible node under a screen point in the top
+     * window there (an app, the launcher or the system bars), with the
+     * clickable thing it belongs to. Text and descriptions are cut short;
+     * password fields are named only as such.
+     */
+    override fun hitAt(at: Pt): String? {
+        val x = at.x.toInt()
+        val y = at.y.toInt()
+        val all = try { windows } catch (_: Throwable) { emptyList() }
+        // windows are listed top first; overlays of our own are not what a tap hits.
+        val w = all.firstOrNull { win ->
+            win.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                Rect().also { win.getBoundsInScreen(it) }.contains(x, y)
+        } ?: return null
+        val root = w.root ?: return "window of ${w.title ?: "unknown"} (no content)"
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
+        fun walk(n: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 40 || !n.isVisibleToUser) return
+            val r = Rect().also { n.getBoundsInScreen(it) }
+            if (!r.contains(x, y)) return
+            val area = r.width().toLong() * r.height()
+            if (area <= bestArea) { best = n; bestArea = area }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it, depth + 1) }
+        }
+        walk(root, 0)
+        val hit = best ?: return "${root.packageName}: nothing there"
+        var clicky: AccessibilityNodeInfo? = hit
+        var hops = 0
+        while (clicky != null && !clicky.isClickable && hops < 6) { clicky = clicky.parent; hops++ }
+        fun describe(n: AccessibilityNodeInfo): String {
+            val name = if (n.isPassword) "(password)" else
+                (clean(n.text) ?: clean(n.contentDescription) ?: n.viewIdResourceName?.substringAfter(":id/"))?.take(40)
+            val cls = n.className?.toString()?.substringAfterLast('.') ?: "View"
+            return cls + (name?.let { " \"$it\"" } ?: "")
+        }
+        val tail = when {
+            clicky == null -> " (nothing clickable)"
+            clicky == hit -> " (clickable)"
+            else -> " inside clickable ${describe(clicky)}"
+        }
+        return describe(hit) + tail + " in ${root.packageName}"
+    }
+
     // ------------------------------------------------------- element actions
 
     override fun axAct(element: AxElement, action: AxAction, pkg: String?, axOnly: Boolean): String {
@@ -675,15 +720,32 @@ class AgentService : AccessibilityService(), Device {
         throw LineError("bad_command: this field has no enter action; tap its send or search button")
     }
 
+    /**
+     * The list of all apps (Samsung's Apps screen, the app drawer): home, then
+     * a swipe up from the lower middle of the home screen, which opens it on
+     * One UI, Pixel and most launchers. Android's own "all apps" action is
+     * not used: launchers may ignore it while Android still reports success.
+     */
+    private fun allApps(): String {
+        if (!performGlobalAction(GLOBAL_ACTION_HOME)) throw LineError("bad_command: Android refused home")
+        Thread.sleep(700) // the home screen settles (its open animation)
+        if (cancelled.get()) throw LineError("bad_command: interrupted by the user")
+        val (w, h) = screenSize()
+        swipe(Touch.Swipe(listOf(Pt(w / 2f, h * 0.72f), Pt(w / 2f, h * 0.22f)), 260, 0))
+        return "global-action+gesture"
+    }
+
     private fun key(k: KeyAction, pkg: String?): String {
         when (k) {
             is KeyAction.System -> {
+                if (k.action == KeyAction.Global.ALL_APPS) return allApps()
                 val action = when (k.action) {
                     KeyAction.Global.BACK -> GLOBAL_ACTION_BACK
                     KeyAction.Global.HOME -> GLOBAL_ACTION_HOME
                     KeyAction.Global.RECENTS -> GLOBAL_ACTION_RECENTS
                     KeyAction.Global.NOTIFICATIONS -> GLOBAL_ACTION_NOTIFICATIONS
                     KeyAction.Global.QUICK_SETTINGS -> GLOBAL_ACTION_QUICK_SETTINGS
+                    KeyAction.Global.ALL_APPS -> GLOBAL_ACTION_HOME // handled above
                 }
                 if (k.action == KeyAction.Global.BACK) requireFront(pkg)
                 if (!performGlobalAction(action)) throw LineError("bad_command: Android refused $k")

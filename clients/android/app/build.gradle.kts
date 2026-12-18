@@ -22,8 +22,8 @@ android {
         // API 30: AccessibilityService.takeScreenshot and ACTION_IME_ENTER.
         minSdk = 30
         targetSdk = 36
-        versionCode = 303
-        versionName = "0.3.3"
+        versionCode = 304
+        versionName = "0.3.4"
         ndk {
             // Phones (arm64) and the x86_64 emulator.
             abiFilters += listOf("arm64-v8a", "x86_64")

@@ -147,7 +147,7 @@ def is_browser(app: str | None) -> bool:
 # The keys the Android client can press (its accessibility service's global
 # and text-field actions). Other shortcuts go to the model there.
 ANDROID_PRESSABLE = frozenset(
-    {"back", "home", "recents", "notifications", "quicksettings", "return", "delete", "forwarddelete", "escape",
+    {"back", "home", "recents", "notifications", "quicksettings", "allapps", "return", "delete", "forwarddelete", "escape",
      "tab", "space", "left", "right", "up", "down", "pageup", "pagedown"}
 )
 ANDROID_CHORDS = frozenset({("control", "a"), ("control", "c"), ("control", "x"), ("control", "v")})
@@ -159,7 +159,9 @@ _ANDROID_NAV = re.compile(
     r"(?:(?P<home>(?:go\s+|take\s+me\s+|show\s+|open\s+)?(?:back\s+)?(?:to\s+)?(?:the\s+|my\s+)?home(?:\s+screen|\s+page)?)"
     r"|(?P<recents>(?:show\s+|open\s+|go\s+to\s+)?(?:the\s+|my\s+)?"
     r"(?:recent\s+(?:apps?|screens?|tasks?)(?:\s+screen)?|recents(?:\s+screen)?|app\s+switcher|overview(?:\s+screen)?))"
-    r"|(?P<notifications>(?:show\s+|open\s+|pull\s+down\s+)?(?:the\s+|my\s+)?notifications))$"
+    r"|(?P<notifications>(?:show\s+|open\s+|pull\s+down\s+)?(?:the\s+|my\s+)?notifications)"
+    r"|(?P<allapps>(?:show\s+|open\s+|go\s+to\s+)?(?:the\s+|my\s+)?"
+    r"(?:apps?\s+(?:library|drawer|screen|list)|all\s+(?:my\s+)?apps|apps?\s+tray)))$"
 )
 
 

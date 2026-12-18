@@ -235,10 +235,10 @@ def test_risk_question_marks_element_text_as_untrusted():
 # ----------------------------------------------------------------- server
 @asynccontextmanager
 async def client(
-    mode="background", target="FixtureApp", decider="local", script=None, monkeypatch=None, modes=None, platform=None
+    mode="background", target="FixtureApp", decider="local", script=None, monkeypatch=None, modes=None, platform=None, **extra
 ):
     """`platform`: the client's OS in session.create; None leaves it out (the brain's own OS)."""
-    hub = Hub(Config(provider="fake", decider=decider, stt="fake:search"))
+    hub = Hub(Config(provider="fake", decider=decider, stt="fake:search", drive_allowed=bool(extra.get("drive_consent"))))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             create = dict(mode=mode, modes=modes or ["dry-run", "background", "drive", mode])
@@ -246,6 +246,7 @@ async def client(
                 create["target_app"] = target
             if platform:
                 create["platform"] = platform
+            create.update(extra)
             await send(ws, "session.create", **create)
             await until(ws, "session.created")
             await ws.send(frame())
@@ -386,6 +387,24 @@ def test_tables_only_from_a_target_app_client():
             assert s.elements.latest is None and err
             with pytest.raises(ValueError):
                 await s.call("act", lines=["press #1"])  # no table: rejected, nothing sent
+
+    asyncio.run(run())
+
+
+def test_android_phone_mode_sends_tables_without_a_target_app():
+    """Android Phone mode (drive, no target app): the screen's tables are
+    accepted and element lines reach the client with their table."""
+
+    async def run():
+        async with client(mode="drive", target=None, platform="android", drive_consent=True) as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, RESULT))
+            await asyncio.sleep(0.05)
+            assert s.elements.latest.table == "t1" and s.tables_allowed()
+            work = asyncio.create_task(s.call("act", lines=["press #2"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "press #2" and c["element"] == dict(table="t1", n=2)
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            assert "ok" in (await work)[-1]
 
     asyncio.run(run())
 

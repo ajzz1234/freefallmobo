@@ -441,6 +441,17 @@ class Session:
         if mode == "drive" and not self.consent:
             raise ValueError("drive requires explicit app consent")
 
+    def tables_allowed(self) -> bool:
+        """May the client send accessibility element tables (`ax.elements`)?
+        A client bound to one target app, for that app. The Android client
+        too in Phone mode, for the app in front: its screenshots show the
+        whole screen anyway, and its tables leave out password fields and
+        anything the frame does not show. Element ids let a model tap the
+        real button instead of guessing pixels on a small touch screen."""
+        if self.local:
+            return False
+        return bool(self.target_app) or resolve_platform(self.platform) == "android"
+
     def scripted_ok(self, mode):
         """May a scripted model (fake:) send input in `mode`? Dry-run and
         Guide always (Guide never sends input). Otherwise only background
@@ -872,8 +883,11 @@ class Session:
                 self.resolve(d["query_id"], d)
             case "ax.elements":
                 # Only from a client bound to one target app: its tables hold
-                # that app's elements and nothing else (PROTOCOL.md).
-                if not self.target_app or self.local:
+                # that app's elements and nothing else (PROTOCOL.md). The
+                # Android client also sends them for the whole screen: its
+                # frames already show that screen, and it drops password
+                # fields and anything off the frame (tables_allowed).
+                if not self.tables_allowed():
                     raise ValueError("element tables need a client with a target app")
                 self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
@@ -1005,7 +1019,7 @@ class Session:
             gate=WireGate(self, decision),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
-            elements=self.elements if self.target_app and not self.local else None,
+            elements=self.elements if self.tables_allowed() else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
@@ -1499,7 +1513,7 @@ class Session:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
-                elements = self.elements if self.target_app and not self.local else None
+                elements = self.elements if self.tables_allowed() else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()

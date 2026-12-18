@@ -166,7 +166,7 @@ MODIFIERS = frozenset(MODIFIER_FLAGS)
 # The Android client's system keys (platform "android"): global actions of
 # its accessibility service, not keyboard keys. They have no key code: a
 # desktop session refuses them (brain/loop.py) and no desktop executor posts them.
-ANDROID_KEYS = frozenset({"back", "recents", "notifications", "quicksettings"})
+ANDROID_KEYS = frozenset({"back", "recents", "notifications", "quicksettings", "allapps"})
 ANDROID_ALIASES: dict[str, str] = {
     "recent": "recents",
     "recentapps": "recents",
@@ -177,6 +177,14 @@ ANDROID_ALIASES: dict[str, str] = {
     "appswitcher": "recents",
     "notification": "notifications",
     "quick_settings": "quicksettings",
+    # The list of every app (Samsung's Apps screen, the app drawer).
+    "all_apps": "allapps",
+    "appdrawer": "allapps",
+    "app_drawer": "allapps",
+    "applibrary": "allapps",
+    "app_library": "allapps",
+    "appsscreen": "allapps",
+    "apps_screen": "allapps",
 }
 
 

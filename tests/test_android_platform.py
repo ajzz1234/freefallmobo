@@ -102,7 +102,7 @@ def test_desktop_keys_are_not_foreign_anywhere():
 
 
 def test_android_system_navigation_is_a_global_shortcut():
-    for line in ("press home", "press recents", "press notifications", "press quicksettings"):
+    for line in ("press home", "press recents", "press notifications", "press quicksettings", "press allapps"):
         assert global_shortcut(_cmd(line), "android")
     assert not global_shortcut(_cmd("press back"), "android")  # back stays inside the app
     assert not global_shortcut(_cmd("press return"), "android")
@@ -125,6 +125,11 @@ def test_android_system_navigation_is_a_global_shortcut():
         ("go back to the home screen", ("home",)),
         ("take me home", ("home",)),
         ("please go home", ("home",)),
+        ("open app library", ("allapps",)),
+        ("open the app drawer", ("allapps",)),
+        ("show all apps", ("allapps",)),
+        ("open my apps screen", ("allapps",)),
+        ("press app_drawer", ("allapps",)),
         ("press ctrl+a", ("control", "a")),
     ],
 )

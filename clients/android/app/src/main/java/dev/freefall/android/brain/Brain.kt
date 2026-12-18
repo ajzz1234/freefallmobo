@@ -50,7 +50,8 @@ class Brain(private val context: Context, private val settings: Settings, privat
             if (settings.allowCleartext) env["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] = "1"
         }
         val args = mutableListOf<String>()
-        args += Providers.sttArgs(keys.containsKey("OPENAI_API_KEY"), keys.containsKey("GEMINI_API_KEY"))
+        args += Providers.sttArgs(keys.containsKey("OPENAI_API_KEY"), keys.containsKey("GEMINI_API_KEY"), provider)
+        args += Providers.deciderArgs(provider, spec)
         val lang = settings.language
         if (lang.length in 2..3 && lang.all { it.isLetter() }) args += listOf("--stt-language", lang)
         return Plan(provider, spec, keys, env, args)

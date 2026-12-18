@@ -34,6 +34,13 @@ class SttTest {
         assertEquals(emptyList<String>(), Providers.sttArgs(hasOpenAi = true, hasGemini = true))
         assertEquals(listOf("--stt", "gemini"), Providers.sttArgs(hasOpenAi = false, hasGemini = true))
         assertEquals(emptyList<String>(), Providers.sttArgs(hasOpenAi = false, hasGemini = false))
+        val gemini = Providers.named("Gemini")
+        assertEquals(listOf("--stt", "gemini"), Providers.sttArgs(hasOpenAi = true, hasGemini = true, provider = gemini))
+        assertEquals(emptyList<String>(), Providers.sttArgs(hasOpenAi = true, hasGemini = true, provider = Providers.named("OpenAI")))
+        assertEquals(listOf("--decider", "structured:gemini:gemini-3.1-flash-lite"),
+            Providers.deciderArgs(gemini, gemini.spec("")))
+        assertEquals(emptyList<String>(), Providers.deciderArgs(Providers.named("OpenAI"), "openai:gpt-6-luna"))
+        assertEquals(listOf("--decider", "local"), Providers.deciderArgs(Providers.named("Demo"), "fake:demo"))
         assertEquals(true, Providers.brainKeyEnvs(Providers.named("OpenRouter"), "gemini-live:gemini-live-1").contains("GEMINI_API_KEY"))
     }
 }
