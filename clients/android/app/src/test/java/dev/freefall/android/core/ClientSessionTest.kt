@@ -397,4 +397,60 @@ class ClientSessionTest {
         assertEquals(7L, p.seq)
         assertEquals(9.toByte(), p.payload[0])
     }
+
+    @Test
+    fun framesDoNotPileUpBehindASlowCommandAndItsOldFrameStillMaps() {
+        // 0.3.8 on a phone: `open` took a second, the frames of that second pushed out the
+        // size of the one the next tap was planned on, and the task died (no_frame_mapping).
+        val t = FakeTransport()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val d = object : Device by FakeDevice() {
+            override fun open(target: String, pkg: String?): String { gate.await(3, TimeUnit.SECONDS); return "launcher" }
+        }
+        val s = ClientSession(SessionConfig(mode = Mode.DRIVE, driveConsent = true), t, d, Ui())
+        s.start(1080, 2400)
+        s.onText(brain(Ev.SESSION_CREATED, JSONObject().put("session", "s_1").put("brain", "b")))
+        s.offerFrame(ByteArray(1), 540, 1200, 1080, 2400, 0.0, null)
+        t.next(Ev.FRAME_META)
+        s.onText(commands("open \"Chrome\"", "click 100 200", mode = Mode.DRIVE))
+        Thread.sleep(50)
+        repeat(700) { s.offerFrame(ByteArray(it % 100 + 2), 540, 1200, 1080, 2400, 0.0, null) }
+        gate.countDown()
+        val r = results(t)
+        assertTrue(r.toString(), r.getJSONObject(0).getBoolean("ok") && r.getJSONObject(1).getBoolean("ok"))
+        assertEquals(2, t.next(Ev.FRAME_META).getJSONObject("data").getInt("seq"))
+        Thread.sleep(50)
+        assertEquals(2, t.binaries.size) // the first, and only the newest of the 700
+        // An answer for a frame no longer kept: the screen's size never changed, so the tap still maps.
+        s.onText(commands("click 100 200", mode = Mode.DRIVE) { _, c -> c.put("frame_seq", 999) })
+        assertTrue(results(t).getJSONObject(0).getBoolean("ok"))
+        // After a fold or a turn it is ambiguous: refused.
+        s.offerFrame(ByteArray(1), 540, 600, 1080, 1200, 0.0, null)
+        t.next(Ev.FRAME_META)
+        s.onText(commands("click 100 200", mode = Mode.DRIVE) { _, c -> c.put("frame_seq", 999) })
+        assertEquals("no_frame_mapping", results(t).getJSONObject(0).getString("error"))
+    }
+
+    @Test
+    fun anElementThatMovedIsPressedWhereItIsNowUnlessItIsAmbiguous() {
+        fun node(title: String?, y: Int) = AxNode("button", title = title, owner = "a", rect = intArrayOf(10, y, 50, 20), handle = y)
+        fun press(before: List<AxNode>, after: List<AxNode>): Pair<JSONObject, FakeDevice> {
+            val t = FakeTransport(); val d = FakeDevice()
+            d.nodes = before
+            val s = ClientSession(SessionConfig(mode = Mode.DRIVE, driveConsent = true), t, d, Ui())
+            s.start(1080, 2400)
+            s.onText(brain(Ev.SESSION_CREATED, JSONObject().put("session", "s_1").put("brain", "b")))
+            s.offerFrame(ByteArray(1), 540, 1200, 1080, 2400, 0.0, "a")
+            val table = t.next(Ev.AX_ELEMENTS).getJSONObject("data").getString("table")
+            d.nodes = after
+            s.onText(commands("press #1", mode = Mode.DRIVE) { _, c -> c.put("element", JSONObject().put("table", table).put("n", 1)) })
+            return results(t).getJSONObject(0) to d
+        }
+        val (moved, d) = press(listOf(node("Send", 100)), listOf(node("Send", 300)))
+        assertTrue(moved.toString(), moved.getBoolean("ok"))
+        assertEquals(300, d.acted.single().first.handle)
+        assertEquals("stale_target", press(listOf(node("Add", 100)), listOf(node("Add", 300), node("Add", 500))).first.getString("error"))
+        assertEquals("stale_target", press(listOf(node(null, 100)), listOf(node(null, 300))).first.getString("error"))
+        assertEquals("stale_target", press(listOf(node("Send", 100)), listOf(node("Delete", 100))).first.getString("error"))
+    }
 }

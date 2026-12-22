@@ -48,6 +48,24 @@ ROLE_WORDS: dict[str, set[str]] = {
     "tab": {"AXTab", "AXRadioButton"},
     "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
 }
+# The Android, Windows and Linux clients send the protocol's short role names.
+PHONE_ROLES = {
+    "button": "AXButton",
+    "field": "AXTextField",
+    "combobox": "AXComboBox",
+    "text": "AXStaticText",
+    "link": "AXLink",
+    "tab": "AXTab",
+    "checkbox": "AXCheckBox",
+    "radio": "AXRadioButton",
+    "menuitem": "AXMenuItem",
+    "cell": "AXCell",
+    "row": "AXRow",
+    "image": "AXImage",
+}
+# "the address bar" is called url_bar, omnibox or location bar in the tree.
+_ADDRESS = {"address", "url", "omnibox", "location"}
+SYNONYMS = {w: _ADDRESS for w in _ADDRESS}
 ORDINALS = {
     "first": 1,
     "1st": 1,
@@ -96,6 +114,7 @@ STOP = {
     "open",
     "press",
     "tap",
+    "icon",
 }
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
@@ -138,10 +157,15 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
         s = 0.6 if roles else 0.0
     else:
         hit = sum(
-            1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
+            1
+            for w in target_words
+            if w in cw
+            or SYNONYMS.get(w, set()) & cw
+            or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
         )
         s = hit / len(target_words)
     role = c.get("role", "")
+    role = PHONE_ROLES.get(role, role)
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
     if role == "AXStaticText":
@@ -151,6 +175,16 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     if c.get("w", 1) <= 0 or c.get("h", 1) <= 0:
         s = 0.0
     return min(s, 1.0)
+
+
+def _closeness(content: list[str], c: dict) -> float:
+    """On a phone, of two equal matches: how much of the element's own name
+    the description covers. A page's search box beats the browser's "Search
+    or type URL" for "the search field". 0 for a Mac tree, whose order stays."""
+    if c.get("role", "") not in PHONE_ROLES:
+        return 0.0
+    cw = set(words(candidate_text(c)))
+    return round(len(cw & set(content)) / len(cw), 3) if cw else 0.0
 
 
 def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
@@ -172,7 +206,9 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if ordinal is None:
         # Equal matches: what sits in an open menu, popover, sheet or dialog
         # wins (it is on top; the one behind may be covered), then the higher.
-        s, c = max(scored, key=lambda sc: (sc[0], bool(sc[1].get("layer")), -sc[1].get("y", 0)))
+        s, c = max(
+            scored, key=lambda sc: (sc[0], bool(sc[1].get("layer")), _closeness(content, sc[1]), -sc[1].get("y", 0))
+        )
         return c, s
     # Ordinals: among good matches, keep the most common role (rows of
     # results rather than the heading that also says "results"), then count
@@ -181,7 +217,9 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     counts: dict[str, int] = {}
     for _, c in group:
         counts[c.get("role", "")] = counts.get(c.get("role", ""), 0) + 1
-    role = max(counts, key=lambda r: (counts[r], r in INTERACTIVE and r != "AXStaticText"))
+    role = max(
+        counts, key=lambda r: (counts[r], (a := PHONE_ROLES.get(r, r)) in INTERACTIVE and a != "AXStaticText")
+    )
     group = sorted(
         (c for _, c in group if c.get("role", "") == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
     )
@@ -249,6 +287,7 @@ class ProviderGrounder:
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]
 AX_POLL_S = 0.25
+MIN_NAMED = 5  # fewer named elements than this: the app draws its own screen (a game, a canvas)
 
 
 class Resolver:
@@ -346,9 +385,10 @@ class Resolver:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
+    async def find(self, target: str, *, wait_s: float = 1.5, ask_models: bool = True) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
-        then the grounder."""
+        then the grounder. `ask_models=False`: when the app does list named
+        elements, a miss returns at once, without a chooser or grounder call."""
         t0 = time.perf_counter()
         deadline = t0 + wait_s
         cands: list[dict] | None = None
@@ -368,6 +408,9 @@ class Resolver:
             if remaining <= 0:
                 break
             await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining), seq)
+        if not ask_models and sum(1 for c in cands or [] if candidate_text(c).strip()) >= MIN_NAMED:
+            self.stats["miss"] += 1
+            return None
         if cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:

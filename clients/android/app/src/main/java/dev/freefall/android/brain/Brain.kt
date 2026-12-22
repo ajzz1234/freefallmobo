@@ -13,6 +13,7 @@ import org.json.JSONObject
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import kotlin.concurrent.thread
 
 /**
  * The Freefall brain (src/freefall, the same Python the desktop app runs),
@@ -108,6 +109,12 @@ class Brain(private val context: Context, private val settings: Settings, privat
             } catch (_: Throwable) {
             }
         }
+    }
+
+    /** The user starts to speak: open the connection to the model now (no request, no data). Returns at once. */
+    fun prepare() {
+        if (running == null || !Python.isStarted()) return
+        thread(name = "freefall-prepare", isDaemon = true) { runCatching { module().callAttr("prepare") } }
     }
 
     fun status(): JSONObject = try {

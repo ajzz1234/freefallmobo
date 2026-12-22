@@ -30,6 +30,7 @@ import dev.freefall.android.core.AxFocus
 import dev.freefall.android.core.AxNode
 import dev.freefall.android.core.Device
 import dev.freefall.android.core.KeyAction
+import dev.freefall.android.core.AppNames
 import dev.freefall.android.core.LineError
 import dev.freefall.android.core.Mapping
 import dev.freefall.android.core.Mode
@@ -40,6 +41,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import kotlin.math.hypot
 import kotlin.math.max
 
@@ -57,6 +59,8 @@ class AgentService : AccessibilityService(), Device {
 
         /** The macOS role the safety gate knows as a search field (Return searches, never sends). */
         const val SEARCH_ROLE = "AXSearchField"
+        /** How often a wait looks again (an app coming to the front, a field opening). */
+        private const val POLL_MS = 40L
         const val AX_FOCUS_FAILED = "ax_focus_failed"
         /** Browser address bars (Chrome and its forks, Samsung Internet, Firefox, Edge). */
         private val ADDRESS_BAR_IDS = setOf(
@@ -100,6 +104,7 @@ class AgentService : AccessibilityService(), Device {
         super.onServiceConnected()
         instance = this
         FreefallApp.get().agentConnected(this)
+        thread(name = "freefall-apps", isDaemon = true) { runCatching { launcherApps(true) } }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -628,7 +633,7 @@ class AgentService : AccessibilityService(), Device {
         val start = System.currentTimeMillis()
         var look = lookForField(pkg)
         while (look.field == null && System.currentTimeMillis() - start < waitMs && !cancelled.get()) {
-            Thread.sleep(150)
+            Thread.sleep(POLL_MS)
             look = lookForField(pkg)
         }
         look.field?.let { return it }
@@ -638,7 +643,7 @@ class AgentService : AccessibilityService(), Device {
             if (pressed != null) {
                 val opened = System.currentTimeMillis()
                 while (System.currentTimeMillis() - opened < 2500 && !cancelled.get()) {
-                    Thread.sleep(150)
+                    Thread.sleep(POLL_MS)
                     look = lookForField(pkg)
                     look.field?.let { return it }
                 }
@@ -921,19 +926,29 @@ class AgentService : AccessibilityService(), Device {
             if (pkg != null) throw LineError("off_target_app: in Private mode Freefall stays in ${appName(pkg)}")
             val uri = Uri.parse(if (t.startsWith("http")) t else "https://$t")
             if (uri.scheme != "https" && uri.scheme != "http") throw LineError("bad_command: only web addresses open")
-            startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            return "intent"
+            val view = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val before = frontPackage()
+            startActivity(view)
+            // Android can drop a launch without an error: the page is open once another app
+            // came to the front, or at once when the app that shows it was there already.
+            val shows = packageManager.resolveActivity(view, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+            if (before != null && before == shows) return "intent"
+            val end = System.currentTimeMillis() + 3000
+            while (System.currentTimeMillis() < end && !cancelled.get()) {
+                val front = frontPackage()
+                if (front != null && (front != before || front == shows)) return "intent ($front)"
+                Thread.sleep(POLL_MS)
+            }
+            if (cancelled.get()) throw LineError("bad_command: interrupted by the user")
+            // An app that shows this site itself may already have been in front: not a failure Freefall can be sure of.
+            return "intent (${before ?: "the same app"} stayed in front)"
         }
         val pm = packageManager
-        val launchers = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), PackageManager.MATCH_ALL)
-        val name = t.lowercase()
-        val match = launchers.firstOrNull { it.loadLabel(pm).toString().lowercase() == name }
-            ?: launchers.firstOrNull { it.loadLabel(pm).toString().lowercase().startsWith(name) }
-            ?: launchers.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(name) }
+        val match = findApp(t, launcherApps(false)) ?: findApp(t, launcherApps(true)) // or installed since
             ?: throw LineError("bad_command: no app named \"$t\" on this phone")
-        val found = match.activityInfo.packageName
+        val found = match.pkg
         if (pkg != null && found != pkg) throw LineError("off_target_app: in Private mode Freefall stays in ${appName(pkg)}")
-        val label = match.loadLabel(pm).toString()
+        val label = match.label
         val intent = pm.getLaunchIntentForPackage(found) ?: throw LineError("bad_command: $label cannot be opened")
         if (frontPackage() == found) return "launcher" // already in front
         startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
@@ -949,12 +964,31 @@ class AgentService : AccessibilityService(), Device {
         )
     }
 
-    /** `pkg` is the app in front within `ms` (checked every 100 ms). */
+    private class LauncherApp(val label: String, val pkg: String)
+
+    @Volatile private var apps: Pair<Long, List<LauncherApp>>? = null
+
+    /** The phone's apps by label. Reading every label takes a while, so the list is kept for ten minutes. */
+    private fun launcherApps(again: Boolean): List<LauncherApp> {
+        val now = System.currentTimeMillis()
+        apps?.let { (at, list) -> if (!again && now - at < 600_000) return list }
+        val pm = packageManager
+        val list = pm.queryIntentActivities(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), PackageManager.MATCH_ALL,
+        ).map { LauncherApp(it.loadLabel(pm).toString(), it.activityInfo.packageName) }
+        apps = now to list
+        return list
+    }
+
+    private fun findApp(name: String, list: List<LauncherApp>): LauncherApp? =
+        list.getOrNull(AppNames.match(name, list.map { it.label }))
+
+    /** `pkg` is the app in front within `ms`. */
     private fun cameToFront(pkg: String, ms: Long): Boolean {
         val end = System.currentTimeMillis() + ms
         while (System.currentTimeMillis() < end && !cancelled.get()) {
             if (frontPackage() == pkg) return true
-            Thread.sleep(100)
+            Thread.sleep(POLL_MS)
         }
         return frontPackage() == pkg
     }

@@ -135,6 +135,12 @@ How to work:
 - Start with the single most useful command immediately; speed matters.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog, the keyboard appearing).
+- To search the web or a site with a public search address, open the result in one step instead of tapping through the browser: open "https://en.wikipedia.org/w/index.php?search=elon%20musk", open "https://www.google.com/search?q=...", open "https://www.youtube.com/results?search_query=...". Use only addresses you are sure of.
+- open is the last action of a turn: lines after it were written for the old screen and do not run.
+- Prefer the numbered elements (press #12, type #7 "text") when a list comes with the screenshot: faster and surer than pixels.
+- Never write wait after an action: Freefall waits for the screen to settle before the next screenshot. Use wait only for something slow you were told to wait for.
+- When your lines finish the whole task, write done "summary" right after them, in the same reply.
+- If a line did not run, do not repeat it as it was: look at the new screenshot and go another way.
 - To open or switch to an app, write open "Name", even when its icon is on screen: it never misses. press back goes back one screen or closes the keyboard, a menu or a dialog; press home shows the home screen; press recents the app switcher; press allapps the list of all apps (the app drawer, Apps screen or app library).
 - To fill a text field: click it, then type "...". press return submits a search or moves to the next field. To replace a field's text: click it, press ctrl+a, then type.
 - In many apps the search bar on the main page is only a button that opens a search page: tap it, end the turn, and type into the field the next screenshot shows.

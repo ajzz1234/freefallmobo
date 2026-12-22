@@ -8,6 +8,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** The socket to the brain. Sends may come from any thread. */
 interface Transport {
@@ -92,7 +93,7 @@ data class SessionConfig(
     val confirmations: Boolean = true,
     val appNotes: Boolean = true,
     val ownerToken: String? = null,
-    val clientName: String = "freefall-android/0.3.0",
+    val clientName: String = "freefall-android/0.3.9",
     val draw: Boolean = true,
     /** Speak replies on the phone (`say` lines and Live's voice). */
     val speak: Boolean = false,
@@ -333,15 +334,32 @@ class ClientSession(
      * A captured frame. `front` is the package in front when it was taken;
      * in Private mode a frame of anything but the bound app is never sent.
      */
-    fun offerFrame(jpeg: ByteArray, width: Int, height: Int, screenW: Int, screenH: Int, captured: Double, front: String?) =
-        post {
-            if (created == null) return@post
-            if (cfg.privatePackage != null && front != cfg.privatePackage) return@post
+    fun offerFrame(jpeg: ByteArray, width: Int, height: Int, screenW: Int, screenH: Int, captured: Double, front: String?) {
+        // Only the newest frame waits for this thread. While a command ran for
+        // seconds (open, a long swipe) every frame used to queue up behind it,
+        // each with a full read of the screen's elements, and the brain then
+        // worked through old screens while the newest one waited.
+        if (waiting.getAndSet(Offer(jpeg, width, height, screenW, screenH, captured, front)) == null) post { sendFrame() }
+    }
+
+    private class Offer(
+        val jpeg: ByteArray, val width: Int, val height: Int, val screenW: Int, val screenH: Int,
+        val captured: Double, val front: String?,
+    )
+
+    private val waiting = AtomicReference<Offer?>(null)
+
+    private fun sendFrame() {
+            val o = waiting.getAndSet(null) ?: return
+            val (width, height) = o.width to o.height
+            val (screenW, screenH) = o.screenW to o.screenH
+            if (created == null) return
+            if (cfg.privatePackage != null && o.front != cfg.privatePackage) return
             seq++
             val s = seq
-            transport.sendBinary(Media.encode(Media.SCREEN_FRAME, now(), s, jpeg))
+            transport.sendBinary(Media.encode(Media.SCREEN_FRAME, now(), s, o.jpeg))
             val meta = JSONObject().put("seq", s).put("width", width).put("height", height).put("display", 1)
-                .put("scale", width.toDouble() / screenW).put("captured", captured)
+                .put("scale", width.toDouble() / screenW).put("captured", o.captured)
             if (cfg.privatePackage != null) {
                 meta.put("region", JSONArray().put(0).put(0).put(screenW).put(screenH)).put("windows", 1)
             }
@@ -367,9 +385,8 @@ class ClientSession(
         if (last != null && last.second == size && last.first.size == elements.size &&
             last.first.indices.all { last.first[it].wireEquals(elements[it]) } && tables.isNotEmpty()
         ) {
-            // Same elements: the handles may be newer, keep them for acting.
-            val name = tables.removeLast().name
-            tables.addLast(Table(name, elements, owner))
+                val name = tables.removeLast().name
+            tables.addLast(Table(name, plain(elements), owner))
             send(
                 Ev.AX_ELEMENTS,
                 JSONObject().put("table", name).put("frame_seq", s).put("frame", JSONArray().put(m.frameW).put(m.frameH))
@@ -379,14 +396,17 @@ class ClientSession(
         }
         tableSerial++
         val name = "t$tableSerial"
-        tables.addLast(Table(name, elements, owner))
+        tables.addLast(Table(name, plain(elements), owner))
         while (tables.size > KEEP_TABLES) tables.removeFirst()
-        lastTable = elements to size
+        lastTable = plain(elements) to size
         val data = JSONObject().put("table", name).put("frame_seq", s).put("frame", JSONArray().put(m.frameW).put(m.frameH))
             .put("elements", JSONArray().also { a -> elements.forEach { a.put(it.toJson()) } })
         if (truncated) data.put("truncated", true)
         send(Ev.AX_ELEMENTS, data)
     }
+
+    /** Without the handles: acting reads the screen again, and old handles would hold old screens in memory. */
+    private fun plain(elements: List<AxElement>) = elements.map { if (it.handle == null) it else it.copy(handle = null) }
 
     private fun answerQuery(d: JSONObject) {
         val m = frames.peekLast()?.second
@@ -500,7 +520,14 @@ class ClientSession(
 
     private fun frameMapping(c: JSONObject): Mapping {
         val s = if (c.has("frame_seq")) c.optLong("frame_seq") else if (c.has("seq")) c.optLong("seq") else -1
-        return mappingFor(s) ?: frames.peekLast()?.second.takeIf { s < 0 } ?: throw LineError("no_frame_mapping")
+        val newest = frames.peekLast()?.second
+        return mappingFor(s) ?: newest.takeIf { s < 0 || onlySize() } ?: throw LineError("no_frame_mapping")
+    }
+
+    /** Every frame kept has one size: a frame no longer kept maps to the screen the same way. */
+    private fun onlySize(): Boolean {
+        val m = frames.peekLast()?.second ?: return false
+        return frames.all { it.second == m }
     }
 
     private fun run(c: JSONObject): JSONObject {
@@ -553,7 +580,7 @@ class ClientSession(
         }
         // What a tap lands on, read before it: the log then shows a miss plainly.
         val hit = if (at != null && touches.any { it is Touch.Tap || it is Touch.LongPress }) {
-            try { device.hitAt(at) } catch (_: Throwable) { null }
+            listed(line.point!!) ?: try { device.hitAt(at) } catch (_: Throwable) { null }
         } else null
         if (at != null && hit != null) ui.log("tap ${at.x.toInt()},${at.y.toInt()} lands on $hit")
         var via = "noop"
@@ -564,6 +591,12 @@ class ClientSession(
         }
         return JSONObject().put("via", via)
     }
+
+    /** The smallest listed control at a frame point, from the newest table (no new read of the screen). */
+    private fun listed(p: Pair<Long, Long>): String? = lastTable?.first
+        ?.filter { p.first >= it.x && p.first < it.x + it.w && p.second >= it.y && p.second < it.y + it.h }
+        ?.minByOrNull { it.w.toLong() * it.h }
+        ?.let { "${it.role} \"${(it.title ?: it.label ?: it.placeholder ?: it.id ?: "").take(40)}\"" }
 
     private fun planned(what: String) = JSONObject().put("via", "dry-run").put("planned", JSONArray().put(what))
 
@@ -660,7 +693,11 @@ class ClientSession(
         // Re-read: the element must still be there with the same role, name and frame.
         val m = frames.peekLast()?.second ?: throw LineError("no_frame_mapping")
         val (now, _) = Elements.table(device.tree(pkg, m), pkg, m.frameW, m.frameH)
-        val current = now.firstOrNull { it.sameAs(el) } ?: throw LineError("stale_target")
+        // Moved a little since (a list that settled, the keyboard opening): the
+        // one element with the same role and names is still the one that was meant.
+        val current = now.firstOrNull { it.sameAs(el) }
+            ?: now.filter { it.namedLike(el) }.singleOrNull()
+            ?: throw LineError("stale_target")
         val action = when (line) {
             is Line.PressElement -> AxAction.Press
             is Line.FocusElement -> AxAction.Focus
@@ -849,8 +886,9 @@ class ClientSession(
     val front: String? get() = frontPackage
 
     companion object {
-        const val KEEP_FRAMES = 16
-        const val KEEP_TABLES = 8
+        /** Only sizes are kept, so many: a model's answer may come seconds after the frame it saw. */
+        const val KEEP_FRAMES = 600
+        const val KEEP_TABLES = 40
         /** A little over the brain's FOCUS_REPORT_LAG_S (1.2 s). */
         const val REFRESH_AFTER_CMD_NS = 1_500_000_000L
         const val NOT_OURS = "The brain did not prove it is the brain this app started, so nothing was sent. " +

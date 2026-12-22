@@ -185,6 +185,21 @@ def _run(argv):
             print(_redact(line), file=sys.stderr, flush=True)
 
 
+def prepare() -> str:
+    """Open the connection to the model's server while the user still speaks."""
+    with _LOCK:
+        loop = _STATE["loop"]
+    if loop is None or loop.is_closed():
+        return "no"
+    from freefall.providers._http import rewarm
+
+    try:
+        asyncio.run_coroutine_threadsafe(rewarm(), loop)
+    except RuntimeError:
+        return "no"
+    return "ok"
+
+
 def stop(timeout: float = 5.0) -> str:
     with _LOCK:
         loop, task, t = _STATE["loop"], _STATE["task"], _STATE["thread"]

@@ -65,6 +65,11 @@ data class AxElement(
             kotlin.math.abs(x - o.x) <= 1 && kotlin.math.abs(y - o.y) <= 1 &&
             kotlin.math.abs(w - o.w) <= 1 && kotlin.math.abs(h - o.h) <= 1
 
+    /** Same role and the same names, wherever it is now. Never for an element without a name. */
+    fun namedLike(o: AxElement) =
+        role == o.role && title == o.title && label == o.label && placeholder == o.placeholder && id == o.id &&
+            dialog == o.dialog && listOf(title, label, placeholder).any { !it.isNullOrBlank() }
+
     /** Equal for the "unchanged" table check (handles ignored). */
     fun wireEquals(o: AxElement) = toJson().toString() == o.toJson().toString()
 }

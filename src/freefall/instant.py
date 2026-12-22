@@ -33,6 +33,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from . import web_search
 from .act.keys import parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
@@ -57,6 +58,13 @@ _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
+# "scroll down faster", "more scroll down", "keep scrolling up": a longer scroll (Android).
+_SCROLL_MORE = re.compile(
+    r"^(?:(?P<pre>more|again|faster|keep)\s+)?scroll(?:ing)?\s+(?:the\s+(?:screen|page)\s+)?(?P<dir>up|down)"
+    r"(?:\s+(?P<post>(?:a\s+(?:little|bit)\s+|little\s+|much\s+|even\s+)?(?:more|fast(?:er)?|quick(?:ly|er)?)"
+    r"(?:\s+(?:and\s+)?(?:more|fast(?:er)?))?|again|once|please))?$",
+    re.I,
+)
 _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
@@ -276,6 +284,8 @@ def match(
                     link = retry
             if link:
                 return Intent("open", text=link)
+    if resolve_platform(platform) == "android" and (address := web_search.link(request)):
+        return Intent("open", text=address)
     s = request.replace("’", "'").rstrip(" .!").strip()
     if not s:
         return None
@@ -350,6 +360,13 @@ def match(
         ):
             return None
         return Intent("open", text=name)
+
+    if resolve_platform(platform) == "android" and (m := _SCROLL_MORE.match(low.replace(",", " "))):
+        # Half a page as "scroll down" always did, most of a page for "faster" or "more".
+        words = f"{m['pre'] or ''} {m['post'] or ''}"
+        if re.search(r"more|fast|quick|keep", words):
+            far = 1.8 if re.search(r"fast|quick", words) else 1.0
+            return Intent("scroll", pages=far if m["dir"] == "down" else -far)
 
     m = _SCROLL.match(low)
     if m:

@@ -120,6 +120,24 @@ leaves the phone, and nothing goes anywhere but the model you chose (plus
 OpenAI's speech-to-text if you saved an OpenAI key for voice; otherwise the
 phone's own recognizer hears you; with Gemini picked, Gemini's).
 
+## Speed
+
+- A whole web search in one sentence ("open the browser, go to Wikipedia and
+  search for ...", "search ... on YouTube") opens its result page at once, with
+  no model (`src/freefall/web_search.py`). Anything more goes to the model.
+- After each action the brain waits until the screen is still, not for a fixed
+  time. The pill's own animation does not count as a change of the screen.
+- Live's `act` answers with the names on the new screen, so the model plans on
+  them instead of waiting for the next video frame.
+- With confirmations off, no model is asked to score a line. The rules that
+  refuse a line, and the question before quitting or closing, stay.
+- A line the phone could not do goes back to the model (up to 5 in a row). It no
+  longer ends the task.
+- When a Gemini model answers HTTP 429 the brain goes on with a sibling
+  (`gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`) on the same key: limits
+  count per model (`src/freefall/providers/quota.py`).
+- Diagnostics' log has `timing:` lines: how long the model took, and the screen.
+
 ## How it maps to the computer clients
 
 | Part | Android |

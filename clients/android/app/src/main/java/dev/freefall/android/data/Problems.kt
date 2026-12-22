@@ -8,7 +8,16 @@ package dev.freefall.android.data
 object Problems {
     fun explain(message: String): String {
         val m = message.lowercase()
+        val gemini = "generativelanguage" in m || "(gemini" in m || "gemini:" in m || "gemini-" in m
+        val limited = "exceeded your current quota" in m || "resource_exhausted" in m || "http 429" in m || "(429)" in m
         val hint = when {
+            gemini && limited && "[daily limit]" in m ->
+                "Your Gemini key has used up today's free requests. They come back at midnight Pacific time. To go on " +
+                    "now, turn on billing for the key at aistudio.google.com, or pick another model in Settings > Model."
+            gemini && limited ->
+                "Your Gemini key reached its limit (free keys allow only a few requests a minute, and a number a day). " +
+                    "Wait a minute and ask again. If it keeps happening, turn on billing for the key at aistudio.google.com, " +
+                    "or pick another model in Settings > Model."
             "credit_balance_exhausted" in m || "insufficient_quota" in m || "no credits remaining" in m ||
                 "exceeded your current quota" in m ->
                 "This API key's account has no credit left. A ChatGPT plan (Go, Plus, Pro) does not include API use: " +

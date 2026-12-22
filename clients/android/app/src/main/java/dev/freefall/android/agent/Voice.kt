@@ -149,7 +149,7 @@ class Voice(private val ctx: Context) {
 
     private fun attempt(
         id: Int, order: List<Way>, i: Int, language: String, withLanguage: Boolean, failures: MutableList<String>,
-        partial: (String) -> Unit, log: (String) -> Unit, done: (String?, String?) -> Unit,
+        partial: (String) -> Unit, log: (String) -> Unit, done: (String?, String?) -> Unit, again: Boolean = false,
     ) {
         if (id != listenId) return
         recognizer?.let { try { it.destroy() } catch (_: Exception) {} }
@@ -205,6 +205,14 @@ class Voice(private val ctx: Context) {
                         error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) -> main.postDelayed({
                         attempt(id, order, i, language, false, failures, partial, log, done)
                     }, 150)
+                    // Its service was still closing the last session: the same recognizer, once
+                    // more after a moment. Going to the next one instead made hands-free
+                    // bounce between them, a second or more deaf each time.
+                    !heard && !again && (error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED ||
+                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT) ->
+                        main.postDelayed({
+                            attempt(id, order, i, language, withLanguage, failures, partial, log, done, again = true)
+                        }, 300)
                     // Speech already started: another recognizer cannot hear it again.
                     heard -> done(null, "The phone's speech recognizer stopped (${errorName(error)}). Say it again.")
                     else -> {

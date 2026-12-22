@@ -14,9 +14,10 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
+import dev.freefall.android.core.ScreenHash
 import java.io.ByteArrayOutputStream
 
-/** One frame ready to send: JPEG bytes, its size, and the screen it shows. */
+/** One frame ready to send: JPEG bytes, its size, and the screen it shows. The same object again: the screen did not change. */
 class Frame(val jpeg: ByteArray, val width: Int, val height: Int, val screenW: Int, val screenH: Int, val front: String?)
 
 /**
@@ -73,14 +74,21 @@ class Capture(private val projection: MediaProjection?, private val agent: () ->
 
     /**
      * Take one frame `frameW` pixels wide. Blocks briefly; call off the main
-     * thread. `privatePackage`: only that app's windows show.
+     * thread. `privatePackage`: only that app's windows show. `ignore`: the
+     * screen rectangle of Freefall's own pill, which is not a change of the
+     * screen. When nothing else changed, the last frame comes back as it was
+     * (the same object, the same bytes), without encoding it again.
      */
-    fun grab(frameW: Int, privatePackage: String?): Frame? {
+    fun grab(frameW: Int, privatePackage: String?, ignore: Rect? = null): Frame? {
         val a = agent()
         val (sw, sh) = a?.screenSize() ?: return null
         val front = a.frontPackage()
         if (privatePackage != null && front != privatePackage) return null
         val dpi = a.resources.displayMetrics.densityDpi
+        val last = lastFrame?.takeIf {
+            it.screenW == sw && it.screenH == sh && it.front == front && it.width == frameW.coerceAtMost(sw)
+        }
+        var changed = true
         val bmp: Bitmap = if (usesProjection) {
             try {
                 ensureDisplay(frameW, sw, sh, dpi)
@@ -89,7 +97,18 @@ class Capture(private val projection: MediaProjection?, private val agent: () ->
                 stoppedBySystem = true
                 return null
             }
-            fromReader() ?: return null
+            changed = newImage(sw, sh, ignore)
+            if (!changed && last != null) {
+                // The same screen. Its password fields are looked up again on the
+                // first still frame and once a second: the accessibility tree can
+                // be a moment behind the pixels, and a mask must not be missed.
+                val now = System.currentTimeMillis()
+                if (!recheck && now - maskedAt < 1000) return last
+                recheck = false
+                maskedAt = now
+                if (privatePackage == null && a.secureRects() == lastSecure) return last
+            }
+            lastBitmap?.copy(Bitmap.Config.ARGB_8888, true) ?: return null
         } else {
             val full = a.screenshot() ?: run {
                 lastError = "Android gave no screenshot (a secure app is in front, or too many screenshots)."
@@ -100,7 +119,10 @@ class Capture(private val projection: MediaProjection?, private val agent: () ->
             Bitmap.createScaledBitmap(full, w, h, true).also { if (it !== full) full.recycle() }
         }
         val out = if (bmp.isMutable) bmp else bmp.copy(Bitmap.Config.ARGB_8888, true).also { bmp.recycle() }
-        mask(out, sw, sh, a, privatePackage)
+        lastSecure = a.secureRects()
+        maskedAt = System.currentTimeMillis()
+        recheck = changed
+        mask(out, sw, sh, a, privatePackage, lastSecure)
         val jpeg = ByteArrayOutputStream(64 * 1024).use { s ->
             out.compress(Bitmap.CompressFormat.JPEG, 70, s)
             s.toByteArray()
@@ -109,30 +131,49 @@ class Capture(private val projection: MediaProjection?, private val agent: () ->
         val h = out.height
         out.recycle()
         lastError = null
-        return Frame(jpeg, w, h, sw, sh, front)
+        return Frame(jpeg, w, h, sw, sh, front).also { lastFrame = it }
     }
 
-    private fun fromReader(): Bitmap? {
-        val img = reader?.acquireLatestImage() ?: return lastBitmap?.copy(Bitmap.Config.ARGB_8888, true)
+    private var lastFrame: Frame? = null
+    private var lastHash = 0L
+    private var lastSecure: List<RectF> = emptyList()
+    private var maskedAt = 0L
+    private var recheck = false
+
+    /** Take the newest image into [lastBitmap]. False when there is none, or only the pill moved. */
+    private fun newImage(sw: Int, sh: Int, ignore: Rect?): Boolean {
+        val img = reader?.acquireLatestImage() ?: return false
         try {
             val plane = img.planes[0]
             val pixelStride = plane.pixelStride
+            val skip = ignore?.let {
+                val sx = img.width.toFloat() / sw
+                val sy = img.height.toFloat() / sh
+                intArrayOf((it.left * sx).toInt() - 1, (it.top * sy).toInt() - 1, (it.right * sx).toInt() + 2, (it.bottom * sy).toInt() + 2)
+            }
+            val hash = ScreenHash.of(plane.buffer.asIntBuffer(), img.width, img.height, plane.rowStride / pixelStride, skip)
+            // A pill that was dragged uncovers the screen under it: that is a new picture.
+            val sameSize = lastBitmap?.let { it.width == img.width && it.height == img.height } == true
+            if (sameSize && hash == lastHash && ignore == lastIgnore) return false
+            lastHash = hash
+            lastIgnore = ignore?.let { Rect(it) }
             val rowPadding = plane.rowStride - pixelStride * img.width
             val padded = Bitmap.createBitmap(img.width + rowPadding / pixelStride, img.height, Bitmap.Config.ARGB_8888)
             padded.copyPixelsFromBuffer(plane.buffer)
             val bmp = if (rowPadding == 0) padded else Bitmap.createBitmap(padded, 0, 0, img.width, img.height).also { padded.recycle() }
             lastBitmap?.recycle()
-            lastBitmap = bmp.copy(Bitmap.Config.ARGB_8888, false)
-            return if (bmp.isMutable) bmp else bmp.copy(Bitmap.Config.ARGB_8888, true)
+            lastBitmap = bmp
+            return true
         } finally {
             img.close()
         }
     }
 
-    /** The screen did not change: the reader has no new image, so the last one is reused. */
+    /** The newest picture of the screen, before masking. */
     private var lastBitmap: Bitmap? = null
+    private var lastIgnore: Rect? = null
 
-    private fun mask(b: Bitmap, sw: Int, sh: Int, a: AgentService, privatePackage: String?) {
+    private fun mask(b: Bitmap, sw: Int, sh: Int, a: AgentService, privatePackage: String?, secure: List<RectF>) {
         val sx = b.width.toFloat() / sw
         val sy = b.height.toFloat() / sh
         val c = Canvas(b)
@@ -147,7 +188,7 @@ class Capture(private val projection: MediaProjection?, private val agent: () ->
             val r = Rect()
             while (it.next(r)) c.drawRect(r, black)
         }
-        for (r in a.secureRects()) {
+        for (r in secure) {
             c.drawRect(RectF(r.left * sx, r.top * sy, r.right * sx, r.bottom * sy), black)
         }
     }

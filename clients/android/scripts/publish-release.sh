@@ -10,10 +10,10 @@ set -euo pipefail
 
 REPO="ajzz1234/freefallmobo"
 BRANCH="claude/android-port-1797574363"
-VERSION="0.3.8"
+VERSION="0.3.9"
 TAG="android-v${VERSION}"
 APK="clients/android/release/Freefall-android-${VERSION}.apk"
-SHA256="d968dbb5eafbae0b8a4e8ed0480b05fcc759d016af34b1b393ffa0f00034598a"
+SHA256="ad90fdd46b44ec2571e029bca7eb6ede669f5a31f683c28ce16cfd3b185261db"
 DRY_RUN="${DRY_RUN:-0}"
 
 say() { printf '==> %s\n' "$*"; }

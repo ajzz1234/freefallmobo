@@ -13,6 +13,17 @@ class ProblemsTest {
         assertTrue(out.endsWith("($m)"))
     }
 
+    @Test fun aGeminiLimitIsNotCalledAnOpenAiProblem() {
+        // Word for word from a phone (0.3.8), where the hint talked about ChatGPT plans.
+        val m = "Model call failed (gemini:gemini-3.1-flash-lite): Wait a minute or pick another model. (the model call failed " +
+            "after one retry: HTTP 429 from generativelanguage.googleapis.com: You exceeded your current quota, please check " +
+            "your plan and billing details."
+        val out = Problems.explain(m)
+        assertTrue(out, out.startsWith("Your Gemini key reached its limit"))
+        assertTrue(!out.contains("ChatGPT") && !out.contains("openai", ignoreCase = true))
+        assertTrue(Problems.explain("$m [daily limit]").startsWith("Your Gemini key has used up today's"))
+    }
+
     @Test fun badGeminiKey() {
         val m = "Model call failed (gemini:gemini-3.1-flash-lite): HTTP 400 from generativelanguage.googleapis.com: " +
             "API key not valid. Please pass a valid API key. (400)"

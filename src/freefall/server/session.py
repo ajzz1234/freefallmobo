@@ -32,7 +32,10 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
+from ..decide.structured import StructuredDecider
 from ..providers import get_provider
+from ..providers._http import prewarm
+from ..providers.quota import with_siblings
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
@@ -518,6 +521,8 @@ class Session:
         await self.emit("computer.label.updated", label=self.status)
         if self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
             self.warming = asyncio.create_task(self.warm_provider())
+        elif self.warming is None and platform == "android":
+            self.prepare()
 
     async def warm_provider(self):
         """Get the configured planner ready while the user is still speaking:
@@ -1006,11 +1011,17 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
+        planner = model or get_provider(provider or cfg.provider, cfg)
+        phone = self.platform == "android" and not self.local
+        if phone:
+            planner = with_siblings(planner, cfg, patient=True)
+            if isinstance(decision, StructuredDecider):
+                decision.provider = with_siblings(decision.provider, cfg)
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=planner,
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1042,6 +1053,12 @@ class Session:
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
+                # On a phone these extra questions go to the planner's own model:
+                # each made the next step wait for a second call, and used up a
+                # free key's quota (HTTP 429). The next turn answers both: it
+                # says done, or plans on the screen as it is now.
+                early_done_threshold=None if phone else BrainConfig.early_done_threshold,
+                replan_check=False if phone else None,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
@@ -1106,6 +1123,15 @@ class Session:
         if vendor is not None and self.cfg.api_key(vendor) is None:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
+
+    def prepare(self):
+        """Warm the connection to the chosen model's server (no request, no data)."""
+        try:
+            base = getattr(get_provider(self.cfg.provider, self.cfg), "base_url", None)
+        except Exception:
+            return  # no key or an unknown model: starting a task says so
+        if isinstance(base, str) and base.startswith("https://"):
+            self.warming = asyncio.create_task(prewarm(base))
 
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
         """user=True only for tasks the user started in the app (typed, spoken,

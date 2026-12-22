@@ -56,6 +56,18 @@ class Overlay(private val ctx: Context, private val actions: OverlayActions) {
     private var layer: DrawLayer? = null
     private var bubble: BubbleView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
+    /** Where the pill is on screen (with its shadow), or null: changes there are Freefall's own. */
+    @Volatile var pill: android.graphics.Rect? = null
+        private set
+    private val place = IntArray(2)
+
+    private fun notePill() {
+        val v = bubble ?: run { pill = null; return }
+        v.getLocationOnScreen(place)
+        val m = dp(16f)
+        pill = android.graphics.Rect(place[0] - m, place[1] - m, place[0] + v.width + m, place[1] + v.height + m)
+    }
+
     private val hideReply = Runnable { bubble?.setReply(null) }
     private var card: View? = null
     private var answer: View? = null
@@ -197,6 +209,9 @@ class Overlay(private val ctx: Context, private val actions: OverlayActions) {
         view.setOnTouchListener(drag)
         wm.addView(view, p)
         bubble = view; bubbleParams = p
+        view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> main.post { notePill() } }
+        // The window moves without a layout: look again before each draw.
+        view.viewTreeObserver.addOnPreDrawListener { notePill(); true }
     }
 
     /** After a drag the bubble glides to the nearer side, clear of the bars. */
@@ -219,7 +234,7 @@ class Overlay(private val ctx: Context, private val actions: OverlayActions) {
     private fun removeBubble() {
         main.removeCallbacks(hideReply)
         bubble?.let { runCatching { wm.removeView(it) } }
-        bubble = null; bubbleParams = null
+        bubble = null; bubbleParams = null; pill = null
     }
 
     fun status(text: String) = ui { bubble?.setStatus(text) }

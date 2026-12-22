@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import time
 from typing import Any, AsyncIterator
 
 import httpx
@@ -31,6 +33,10 @@ def timeout_for(url: str) -> httpx.Timeout:
 
 
 USER_AGENT = "freefall/0.1"
+KEEPALIVE_S = 60.0
+PREWARM_EVERY_S = 20.0
+_warmed: dict[str, float] = {}  # base URL -> when it was last warmed
+_last_base = ""  # the model server a session last warmed (rewarm)
 
 # base URL -> (event loop, pooled client). An httpx.AsyncClient belongs to
 # the loop that first used it (its pool holds loop-owned sockets and locks),
@@ -55,11 +61,36 @@ def client(base_url: str = "") -> httpx.AsyncClient:
             timeout=timeout_for(base_url),
             headers={"user-agent": USER_AGENT},
             trust_env=not _is_loopback(httpx.URL(base_url).host),
+            # httpx drops an idle connection after 5 s, less than one step of a
+            # task: the next model call then paid for DNS, TCP and TLS again.
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=KEEPALIVE_S),
         )
         _clients[base_url] = (loop, c)
     else:
         c = entry[1]
     return c
+
+
+async def prewarm(base_url: str) -> None:
+    """Open (or keep) a connection to a model's server before it is needed, so
+    the request itself does not wait for DNS, TCP and TLS. No key and no data
+    is sent; whatever the server answers is ignored, as is a failure."""
+    global _last_base
+    _last_base = base_url or _last_base
+    now = time.monotonic()
+    if not base_url or now - _warmed.get(base_url, -1e9) < PREWARM_EVERY_S:
+        return
+    _warmed[base_url] = now
+    try:
+        await client(base_url).head(_origin(base_url) + "/", timeout=5.0)
+    except Exception:
+        _warmed.pop(base_url, None)
+
+
+async def rewarm() -> None:
+    """Warm the last model server again: the user just started to speak
+    (the Android app calls this through freefall_android.prepare)."""
+    await prewarm(_last_base)
 
 
 async def aclose_all() -> None:
@@ -92,6 +123,24 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
         pass
     # Scrub before cutting, so a key is never left half-visible at the limit.
     return redact_provider_text(text)[:limit]
+
+
+_RETRY_DELAY = re.compile(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"')
+
+
+def quota_details(status: int, body: bytes) -> tuple[str, float | None]:
+    """What a Gemini 429 says beyond its message: which limit was reached
+    (QuotaFailure.quotaId) as a short note, and RetryInfo.retryDelay."""
+    if status != 429:
+        return "", None
+    text = body[:20_000].decode("utf-8", "replace")
+    m = _RETRY_DELAY.search(text)
+    delay = float(m.group(1)) if m else None
+    if "PerDay" in text:
+        return " [daily limit]", delay
+    if "PerMinute" in text:
+        return " [per-minute limit]", delay
+    return "", delay
 
 
 async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
@@ -142,13 +191,14 @@ async def sse_json(
             timing.mark_headers()
         if resp.status_code >= 400:
             body = await resp.aread()
-            text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
+            note, delay = quota_details(resp.status_code, body)
+            text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}{note}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)
             raise ProviderError(
                 text,
                 status=resp.status_code,
-                retry_after=parse_retry_after(resp.headers.get("retry-after")),
+                retry_after=parse_retry_after(resp.headers.get("retry-after")) or delay,
             )
         pending: list[str] = []
         async for data in _sse_data(resp):

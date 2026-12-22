@@ -2191,6 +2191,13 @@ class SafetyGate:
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd, held):
+            if not self.confirmations and self.platform == "android":
+                # The user turned confirmations off: whatever the score, the
+                # line runs (ordered_verdict), so asking a model for it only
+                # costs a call and its wait before every tap. The verdict stays
+                # "confirm", so quit and close shortcuts still ask, and the
+                # deny rules (rule_check above, line_check) are not touched.
+                return Verdict("confirm", "not scored", None, 0.0, "confirmations off")
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)

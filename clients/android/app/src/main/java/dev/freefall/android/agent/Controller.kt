@@ -106,7 +106,8 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
     private var talkStartedAt = 0L
     /** The press that ended a tap-to-talk utterance: its release does nothing more. */
     private var ignoreUp = false
-    private var lastHash = 0
+    private var lastJpeg: ByteArray? = null
+    private var lastLook = 0L
     private var lastSent = 0L
     private var lastTick = 0L
     /** "Always allow": open a new session without confirmations once the task ends. */
@@ -326,15 +327,18 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
 
     private fun startFrames() {
         frameTask?.cancel(false)
-        lastHash = 0
+        lastJpeg = null
         frameTask = frames.scheduleWithFixedDelay({
             try {
                 pumpFrame()
             } catch (e: Throwable) {
                 note("capture: ${e.javaClass.simpleName}: ${e.message}")
             }
-        }, 0, 250, TimeUnit.MILLISECONDS)
+        }, 0, FRAME_MS, TimeUnit.MILLISECONDS)
     }
+
+    /** A task or Live is on: look at the screen as often as it helps. */
+    private val working: Boolean get() = live || !(label in IDLE_LABELS || label.isEmpty())
 
     private fun pumpFrame() {
         val s = session ?: return
@@ -346,14 +350,18 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
             s.tick()
         }
         val c = capture ?: return
+        if (!working && now - lastLook < IDLE_FRAME_MS) return
+        lastLook = now
         // Accessibility screenshots are rate-limited by Android.
         if (!c.usesProjection && now - lastSent < 600) return
-        val f = c.grab(app.settings.frameWidth, s.cfg.privatePackage)
+        val f = c.grab(app.settings.frameWidth, s.cfg.privatePackage, overlay?.pill)
         c.lastError?.let { if (captureNote != it) captureNote = it }
         f ?: return
-        val h = f.jpeg.contentHashCode()
-        if (h == lastHash && now - lastSent < 1000) return
-        lastHash = h
+        // The same bytes: the screen is as it was (capture leaves out the pill's own
+        // animation). Sent once a second all the same, so the brain knows it is current.
+        val same = f.jpeg === lastJpeg || lastJpeg?.contentEquals(f.jpeg) == true
+        if (same && now - lastSent < 1000) return
+        lastJpeg = f.jpeg
         lastSent = now
         s.offerFrame(f.jpeg, f.width, f.height, f.screenW, f.screenH, s.now(), f.front)
     }
@@ -444,6 +452,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         talking = true
         talkStartedAt = System.currentTimeMillis()
         main.post { overlay?.status("Listening…") }
+        app.brain.prepare()
         talkOnPhone = usePhoneSpeech()
         if (talkOnPhone) {
             partial = ""
@@ -580,6 +589,7 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
         // A recognizer that never answers (some phones' services) must not leave hands-free stuck.
         worker.schedule({ main.post { if (handsFree && round == handsFreeRound) { voice.cancelListening(); listenAgain() } } },
             70, TimeUnit.SECONDS)
+        app.brain.prepare()
         voice.listenOnPhone(app.settings.language,
             partial = { partial = it; overlay?.status("“$it”") },
             log = { note(it) }) { text, why ->
@@ -1023,6 +1033,8 @@ class Controller(private val app: FreefallApp) : SessionUi, OverlayActions, Agen
 
     companion object {
         /** Labels the brain shows when no task runs. */
+        const val FRAME_MS = 100L
+        const val IDLE_FRAME_MS = 250L
         val IDLE_LABELS = setOf("Listening", "Paused", "Ready")
         /** Hands-free: these turn the mic off. */
         val STOP_LISTENING = Regex("(?:please\\s+)?(?:stop|pause|end)\\s+listening|mic(?:rophone)?\\s+off|go\\s+to\\s+sleep|that'?s\\s+all")

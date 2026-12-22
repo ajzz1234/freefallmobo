@@ -1,8 +1,11 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
+import sys
+import time
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -384,6 +387,35 @@ RECOVERY_HINTS = {
     "and ask the user to switch to Drive mode.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+# A phone changes screens under the agent all the time (an app still opening,
+# a sheet sliding in), so one refused line is normal there and ending the task
+# for it left "open the browser and search" at the open browser.
+MAX_RECOVERIES_ANDROID = 5
+# Android client refusals that do end the task: the user stopped or took
+# over, or the session itself cannot act. Everything else it refuses before
+# (or without) touching the app, and says why.
+ANDROID_FINAL = (
+    "denied",
+    "no acknowledgement",
+    "dry_run_only",
+    "guide_mode",
+    "held:",
+    "bad_command: stopped by the user",
+    "bad_command: interrupted by the user",
+    "bad_command: drive needs consent",
+    "bad_command: mode ",
+    "bad_command: guide mode",
+    "bad_command: Freefall's accessibility service is off",
+)
+ANDROID_RETRY = "Nothing else of that turn ran. Look at the new screenshot and list, and go on another way."
+# Keys that leave the screen the turn was planned on.
+SCREEN_KEYS = frozenset({"home", "recents", "allapps", "notifications", "quicksettings"})
+# After a phone's screen reacted, the next turn waits until it has been still
+# this long (an app opening, a page loading, a list settling), but never longer
+# than the limits: a turn planned on a half-drawn screen is a wasted turn.
+QUIET_S = 0.22
+QUIET_MAX_S = 0.7
+QUIET_MAX_OPEN_S = 1.6
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -394,11 +426,14 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
-def recoverable(error, mode):
+def recoverable(error, mode, platform=None):
     """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    if not isinstance(error, str) or not error:
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    hint = RECOVERY_HINTS.get(error.split(":")[0].strip())
+    if platform == "android":
+        return None if error.startswith(ANDROID_FINAL) else (hint or ANDROID_RETRY)
+    return hint if mode in ("background", "dry-run") else None
 
 
 def client_to_session(at, frame):
@@ -411,6 +446,17 @@ def client_to_session(at, frame):
     return at + (frame.t - client_ts)
 
 
+async def quiet_screen(s, limit, quiet=QUIET_S):
+    """Wait until no changed frame came for `quiet` seconds, at most `limit`.
+    The phone does not count its own pill as a change (Controller.pumpFrame)."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + limit
+    while (left := end - loop.time()) > 0:
+        seq = s.ring.seq
+        if await s.ring.wait_for(lambda f, seq=seq: f.seq > seq and f.changed, min(quiet, left)) is None:
+            return
+
+
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
@@ -418,9 +464,75 @@ class SessionBrain(Brain):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._left_by: str | None = None  # the line of this turn that left the screen it was planned on
+        self._after_left: list[str] = []  # lines written after it, which did not run
+        self._in_turn = False
+        self._quiet_for: float | None = None  # the action the last quiet wait was for
+        self._opened_app_now = False
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+
+    @property
+    def on_android(self):
+        s = getattr(self.executor, "s", None)
+        return getattr(s, "platform", None) == "android" and not getattr(s, "local", False)
+
+    def _print_timing(self, turn, t0):
+        """For the app's Diagnostics: where each step's time went. Numbers only."""
+        t = getattr(self.provider, "timing", None)
+        start, first = getattr(t, "request_start", None), getattr(t, "first_token_at", None)
+        model = f"model answered after {(first - start) * 1000:.0f} ms" if start and first else "no model answer"
+        print(
+            f"timing: step {turn} {(time.monotonic() - t0) * 1000:.0f} ms, {model} "
+            f"({getattr(self.provider, 'name', '')})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _skips_after_leaving(self, cmd, timing, assessment):
+        """On a phone, lines written after `open` (or home, recents...) were
+        planned on a screen that is gone: a tap would land on whatever is
+        there now. They are skipped, `done` with them, and planned again."""
+        if self._left_by is None or cmd.verb in ("open", "say", "note", "task", "release"):
+            return False
+        if cmd.verb == "done" and not self._after_left:
+            return False
+        if cmd.verb != "wait":  # the loop waits for the screen by itself
+            self._after_left.append(cmd.as_written)
+        if assessment is not None:
+            assessment.cancel()
+        self._not_run(cmd)
+        timing.dispatched_t = self.clock.now()
+        timing.extra["skipped"] = "new screen"
+        self._log("new_screen_skipped", line=cmd.raw)
+        return True
+
+    async def _settle(self):
+        started = time.monotonic()
+        try:
+            return await self._settle_phone()
+        finally:
+            if self.on_android and (ms := (time.monotonic() - started) * 1000) >= 1:
+                print(f"timing: screen settled in {ms:.0f} ms", file=sys.stderr, flush=True)
+
+    async def _settle_phone(self):
+        no_change = await super()._settle()
+        t = self._last_dispatch_t
+        if self.on_android and not self.cfg.dry_run and t is not None and t != self._quiet_for:
+            self._quiet_for = t
+            await quiet_screen(self.executor.s, QUIET_MAX_OPEN_S if self._opened_app_now else QUIET_MAX_S)
+        return no_change
+
+    def _needs_verify(self):
+        """On a phone the checker is the planner's own model, and usually a
+        free key with few calls a minute. A `done` written on its own, after
+        seeing the result, is that model's verdict already; one written in the
+        same turn as an action has not seen what the action did."""
+        return not self.on_android or self._turn_mutated or self._app_check() is not None
+
+    def _done_without_verdict(self):
+        return self.on_android and self._verify_held is None
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -513,6 +625,8 @@ class SessionBrain(Brain):
             if assessment:
                 assessment.cancel()
             return
+        if self._in_turn and self.on_android and self._skips_after_leaving(cmd, timing, assessment):
+            return
         if self.refuses_draw(cmd, timing, assessment):
             return  # over a limit or not drawable on this client: no command id, the run goes on
         if self.skips_past_stroke_limit(cmd, timing, assessment):
@@ -560,20 +674,30 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "stale_target":
+            android = self.on_android
+            self._own_interrupt = android
+            limit = MAX_RECOVERIES_ANDROID if android else MAX_RECOVERIES
+            if error == "stale_target" and not android:
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
-            elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
+            elif (hint := recoverable(error, s.mode, s.platform)) and self._recoveries < limit:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
+            elif android and error:
+                # Say which line and why: "command failed or denied" told the user nothing.
+                what = "type" if cmd.verb in ("type", "el_type") else cmd.as_written[:60]
+                self.killswitch.trigger(f"could not do `{what}`: {error[:160]}")
             else:
                 self.killswitch.trigger("command failed or denied")
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             self._recoveries = 0
+            if cmd.verb == "open" or (cmd.verb == "press" and SCREEN_KEYS & set(cmd.args.get("keys", ()))):
+                self._left_by = cmd.as_written
+                self._opened_app_now = True
             if self.recording is not None and timing.extra.get("verdict") in ("allow", "confirm"):
                 hit = None
                 if cmd.verb in COORD_VERBS:
@@ -644,6 +768,23 @@ class SessionBrain(Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
+        if not self.on_android:
+            return await self._planned_turn(turn)
+        self._left_by, self._after_left, self._in_turn = None, [], True
+        self._opened_app_now = False
+        t0 = time.monotonic()
+        try:
+            return await self._planned_turn(turn)
+        finally:
+            self._in_turn = False
+            self._print_timing(turn, t0)
+            if self._after_left:
+                self.feedback.append(
+                    f"{self._left_by} changed the screen, so the lines after it, written for the old screen, did not "
+                    f"run: {'; '.join(self._after_left[:6])}. Go on from the new screenshot."
+                )
+
+    async def _planned_turn(self, turn):
         result = await super()._turn(turn)
         await self.report_updates()
         return result
